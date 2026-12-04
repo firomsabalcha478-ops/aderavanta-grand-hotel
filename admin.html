@@ -1,0 +1,537 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="robots" content="noindex, nofollow">
+    <title>Hotel Operations | Aderavanta Grand Hotel</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Playfair+Display:wght@500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/style.css">
+</head>
+<body class="admin-page">
+    <main class="container admin-main">
+        <a class="admin-home-link" href="/">← Aderavanta Grand Hotel</a>
+        <header class="admin-heading">
+            <p class="section-label">HOTEL OPERATIONS</p>
+            <h1>Administrator Dashboard</h1>
+            <p>Manage rooms, reservations, housekeeping, restaurant service, guest reviews, and staff roles.</p>
+        </header>
+
+        <form class="admin-login" id="adminLoginForm">
+            <h2>Staff sign in</h2>
+            <p>Sign in with your manager, reception, kitchen, or housekeeping account.</p>
+            <label for="adminUsername">Username</label>
+            <input id="adminUsername" name="username" autocomplete="username" required>
+            <label for="adminPassword">Password</label>
+            <input id="adminPassword" name="password" type="password" autocomplete="current-password" required>
+            <button class="btn btn-primary" type="submit">Sign in</button>
+            <p class="admin-message" id="loginMessage" role="status" aria-live="polite"></p>
+        </form>
+
+        <section class="admin-dashboard" id="adminDashboard" hidden>
+            <div class="admin-dashboard-toolbar">
+                <p id="staffSessionInfo">Signed in to Aderavanta Grand Hotel operations.</p>
+                <div class="admin-actions">
+                    <button class="btn btn-outline admin-refresh" id="refreshDashboard" type="button">Refresh</button>
+                    <button class="admin-logout" id="adminLogout" type="button">Sign out</button>
+                </div>
+            </div>
+            <p class="admin-message" id="dashboardMessage" role="status" aria-live="polite"></p>
+
+            <div class="admin-summary-grid">
+                <article class="admin-summary-card"><span>Room units (clean / total)</span><strong id="summaryRooms">0 / 0</strong></article>
+                <article class="admin-summary-card"><span>Dirty / maintenance</span><strong id="summaryHousekeeping">0 / 0</strong></article>
+                <article class="admin-summary-card"><span>Today’s check-ins / outs</span><strong id="summaryCheckInsOuts">0 / 0</strong></article>
+                <article class="admin-summary-card"><span>Active orders / reviews</span><strong id="summaryOrdersReviews">0 / 0</strong></article>
+            </div>
+
+            <div class="admin-tabs" role="tablist" aria-label="Hotel operations">
+                <button class="admin-tab is-active" type="button" role="tab" aria-selected="true" data-admin-tab="bookings" data-roles="manager,reception">Bookings</button>
+                <button class="admin-tab" type="button" role="tab" aria-selected="false" data-admin-tab="payments" data-roles="manager,reception">Payments</button>
+                <button class="admin-tab" type="button" role="tab" aria-selected="false" data-admin-tab="housekeeping" data-roles="manager,housekeeping,reception">Housekeeping</button>
+                <button class="admin-tab" type="button" role="tab" aria-selected="false" data-admin-tab="maintenance" data-roles="manager,maintenance,housekeeping,reception">Maintenance</button>
+                <button class="admin-tab" type="button" role="tab" aria-selected="false" data-admin-tab="roomUnits" data-roles="manager">Room numbers</button>
+                <button class="admin-tab" type="button" role="tab" aria-selected="false" data-admin-tab="rooms" data-roles="manager">Rooms &amp; rates</button>
+                <button class="admin-tab" type="button" role="tab" aria-selected="false" data-admin-tab="orders" data-roles="manager,kitchen">Restaurant orders</button>
+                <button class="admin-tab" type="button" role="tab" aria-selected="false" data-admin-tab="menu" data-roles="manager,kitchen">Restaurant menu</button>
+                <button class="admin-tab" type="button" role="tab" aria-selected="false" data-admin-tab="reviews" data-roles="manager,reception">Guest reviews</button>
+                <button class="admin-tab" type="button" role="tab" aria-selected="false" data-admin-tab="finance" data-roles="manager">Finance &amp; reports</button>
+                <button class="admin-tab" type="button" role="tab" aria-selected="false" data-admin-tab="staff" data-roles="manager">Staff accounts</button>
+            </div>
+
+            <section class="admin-panel" id="adminPanelBookings" role="tabpanel">
+                <form class="admin-section-card admin-form-grid" id="walkinForm">
+                    <h2>New walk-in or phone reservation</h2>
+                    <label>Guest full name<input name="customerName" minlength="2" maxlength="80" required></label>
+                    <label>Phone number<input name="phone" minlength="7" maxlength="20" placeholder="09XXXXXXXX" required></label>
+                    <label>Email (optional)<input name="email" type="email" maxlength="254" placeholder="guest@example.com"></label>
+                    <label>Room type<select id="walkinRoomType" name="roomType" required></select></label>
+                    <label>Floor<select name="floor">
+                        <option value="">Auto-assign available floor</option>
+                        <option value="First Floor">First Floor</option>
+                        <option value="Second Floor">Second Floor</option>
+                        <option value="Third Floor">Third Floor</option>
+                        <option value="Fourth Floor">Fourth Floor</option>
+                    </select></label>
+                    <label>Guests<input name="guests" type="number" min="1" max="10" value="1" required></label>
+                    <label>Rooms or beds<input name="roomCount" type="number" min="1" max="10" value="1" required></label>
+                    <label>Check-in<input id="walkinCheckIn" name="checkIn" type="date" required></label>
+                    <label>Check-out<input id="walkinCheckOut" name="checkOut" type="date" required></label>
+                    <label>Payment method<select name="paymentMethod" required>
+                        <option value="Cash at hotel">Cash at hotel</option>
+                        <option value="Telebirr">Telebirr</option>
+                        <option value="CBE Birr">CBE Birr</option>
+                        <option value="Bank transfer">Bank transfer</option>
+                        <option value="Card">Card</option>
+                        <option value="PayPal">PayPal</option>
+                    </select></label>
+                    <label>Initial status<select name="status">
+                        <option value="confirmed">Confirmed reservation</option>
+                        <option value="checked_in">Immediate check-in</option>
+                    </select></label>
+                    <label>Payment status<select name="paymentStatus">
+                        <option value="pending">Pending</option>
+                        <option value="paid">Paid at desk</option>
+                    </select></label>
+                    <label>Room number(s) (comma-separated, optional)<input name="roomNumbers" maxlength="100" placeholder="e.g. 101 or 101, 102"></label>
+                    <label>Special requests (optional)<input name="specialRequests" maxlength="500"></label>
+                    <button class="btn btn-primary" type="submit">Create desk booking</button>
+                    <p class="admin-message" id="walkinMessage" role="status" aria-live="polite"></p>
+                </form>
+
+                <div class="admin-section-card" id="bookingInvoiceCard" hidden>
+                    <div class="admin-list-toolbar">
+                        <h2>Guest invoice</h2>
+                        <div class="admin-actions">
+                            <button class="btn btn-outline" id="printInvoiceBtn" type="button">Print</button>
+                            <button class="btn btn-outline" id="closeInvoiceBtn" type="button">Close</button>
+                        </div>
+                    </div>
+                    <div id="bookingInvoiceContainer"></div>
+                </div>
+
+                <div class="admin-section-card">
+                    <h2>Guest reservations, room assignment &amp; transfers</h2>
+                    <p>Assign clean room number(s) before check-in. Checking out automatically marks assigned rooms dirty for housekeeping.</p>
+                    <div class="admin-card-list" id="bookingList"></div>
+                </div>
+                <div class="admin-section-card">
+                    <h2>Cancellation requests awaiting review</h2>
+                    <p>Approved requests cancel the reservation and release its held inventory. Payment refunds remain a separate manual action.</p>
+                    <div class="admin-card-list" id="cancellationRequestList"></div>
+                </div>
+            </section>
+
+            <section class="admin-panel" id="adminPanelPayments" role="tabpanel" hidden>
+                <form class="admin-section-card admin-form-grid" id="paymentForm">
+                    <h2>Record payment or refund</h2>
+                    <label>Target<select name="targetType" required>
+                        <option value="booking">Room booking (AGH-...)</option>
+                        <option value="order">Restaurant order (FOOD-...)</option>
+                    </select></label>
+                    <label>Booking or order reference<input name="reference" minlength="5" maxlength="24" placeholder="AGH-... or FOOD-..." required></label>
+                    <label>Transaction type<select name="paymentType" required>
+                        <option value="payment">Payment received</option>
+                        <option value="refund">Refund issued</option>
+                    </select></label>
+                    <label>Method<select name="method" required>
+                        <option value="Cash at hotel">Cash at hotel</option>
+                        <option value="Telebirr">Telebirr</option>
+                        <option value="CBE Birr">CBE Birr</option>
+                        <option value="Bank transfer">Bank transfer</option>
+                        <option value="Card">Card</option>
+                        <option value="PayPal">PayPal</option>
+                        <option value="Chapa">Chapa</option>
+                    </select></label>
+                    <label>Amount (ETB)<input name="amount" type="number" min="1" max="100000000" step="1" required></label>
+                    <label>Payment date<input id="paymentPaidAt" name="paidAt" type="date" required></label>
+                    <label>External ref / transaction ID (optional)<input name="referenceCode" maxlength="80" placeholder="Telebirr / Bank ref"></label>
+                    <label>Notes (optional)<input name="notes" maxlength="300"></label>
+                    <button class="btn btn-primary" type="submit">Record transaction</button>
+                    <p class="admin-message" id="paymentMessage" role="status" aria-live="polite"></p>
+                </form>
+                <div class="admin-section-card">
+                    <h2>Recent payment ledger</h2>
+                    <div class="admin-card-list" id="paymentList"></div>
+                </div>
+                <div class="admin-section-card">
+                    <h2>Online Chapa payment attempts</h2>
+                    <p class="admin-message" id="chapaGatewayStatus" data-role="manager"></p>
+                    <div class="admin-card-list" id="paymentIntentList"></div>
+                </div>
+            </section>
+
+            <section class="admin-panel" id="adminPanelHousekeeping" role="tabpanel" hidden>
+                <form class="admin-section-card admin-form-grid" id="hkTaskForm">
+                    <h2>Schedule housekeeping or inspection task</h2>
+                    <label>Room<select id="hkTaskRoomId" name="roomId" required></select></label>
+                    <label>Task type<select id="hkTaskType" name="taskType" required>
+                        <option value="checkout_clean">Check-out clean</option>
+                        <option value="stayover_clean">Stay-over refresh</option>
+                        <option value="deep_clean">Deep clean</option>
+                        <option value="inspection">Supervisor inspection</option>
+                    </select></label>
+                    <label>Priority<select id="hkTaskPriority" name="priority" required>
+                        <option value="normal">Normal</option>
+                        <option value="high">High</option>
+                        <option value="urgent">Urgent</option>
+                        <option value="low">Low</option>
+                    </select></label>
+                    <label>Assign staff (optional)<select id="hkTaskStaffId" name="assignedStaffId"><option value="">Unassigned</option></select></label>
+                    <label>Due date<input id="hkTaskDueDate" name="dueDate" type="date" required></label>
+                    <label>Notes (optional)<input id="hkTaskNotes" name="notes" maxlength="500" placeholder="Extra pillows, deep bath scrub..."></label>
+                    <button class="btn btn-primary" type="submit">Create task</button>
+                    <p class="admin-message" id="hkTaskMessage" role="status" aria-live="polite"></p>
+                </form>
+
+                <div class="admin-section-card">
+                    <div class="admin-list-toolbar">
+                        <h2>Housekeeping task queue &amp; checklists</h2>
+                        <div class="admin-inline-form">
+                            <select id="hkTaskFilterStatus" aria-label="Filter housekeeping tasks by status">
+                                <option value="">All task statuses</option>
+                                <option value="pending">Pending</option>
+                                <option value="in_progress">In progress</option>
+                                <option value="awaiting_inspection">Awaiting inspection</option>
+                                <option value="completed">Completed</option>
+                                <option value="cancelled">Cancelled</option>
+                            </select>
+                            <select id="hkTaskFilterPriority" aria-label="Filter housekeeping tasks by priority">
+                                <option value="">All priorities</option>
+                                <option value="urgent">Urgent</option>
+                                <option value="high">High</option>
+                                <option value="normal">Normal</option>
+                                <option value="low">Low</option>
+                            </select>
+                        </div>
+                    </div>
+                    <p class="admin-message" id="hkTaskQueueSummary"></p>
+                    <div class="admin-card-list" id="hkTaskList"></div>
+                </div>
+
+                <div class="admin-section-card">
+                    <div class="admin-list-toolbar">
+                        <h2>Housekeeping room board</h2>
+                        <div class="admin-inline-form">
+                            <select id="hkFilterFloor" aria-label="Filter housekeeping by floor">
+                                <option value="">All floors</option>
+                                <option value="First Floor">First Floor</option>
+                                <option value="Second Floor">Second Floor</option>
+                                <option value="Third Floor">Third Floor</option>
+                                <option value="Fourth Floor">Fourth Floor</option>
+                            </select>
+                            <select id="hkFilterStatus" aria-label="Filter housekeeping by status">
+                                <option value="">All statuses</option>
+                                <option value="dirty">Dirty</option>
+                                <option value="inspecting">Inspecting</option>
+                                <option value="clean">Clean</option>
+                                <option value="maintenance">Maintenance</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="admin-card-list" id="housekeepingList"></div>
+                </div>
+
+                <div class="admin-section-card">
+                    <h2>Recent room turnaround history</h2>
+                    <div class="admin-card-list" id="hkLogList"></div>
+                </div>
+            </section>
+
+            <section class="admin-panel" id="adminPanelMaintenance" role="tabpanel" hidden>
+                <div class="admin-section-card" id="mntReportCard" hidden>
+                    <div class="admin-list-toolbar">
+                        <h2>Maintenance report &amp; KPIs</h2>
+                        <form class="admin-inline-form" id="mntReportFilterForm">
+                            <input id="mntReportFrom" name="from" type="date" aria-label="Maintenance report start date" required>
+                            <input id="mntReportTo" name="to" type="date" aria-label="Maintenance report end date" required>
+                            <button class="btn btn-primary" type="submit">Apply</button>
+                        </form>
+                    </div>
+                    <div class="admin-summary-grid">
+                        <article class="admin-summary-card"><span>Open / urgent tickets</span><strong id="mntSumOpenUrgent">0 / 0</strong></article>
+                        <article class="admin-summary-card"><span>Rooms offline</span><strong id="mntSumOffline">0</strong></article>
+                        <article class="admin-summary-card"><span>Preventive / corrective</span><strong id="mntSumTypes">0 / 0</strong></article>
+                        <article class="admin-summary-card"><span>Overdue equipment</span><strong id="mntSumOverdueEq">0</strong></article>
+                        <article class="admin-summary-card"><span>Avg repair time</span><strong id="mntSumAvgHours">0h</strong></article>
+                        <article class="admin-summary-card" id="mntExpenseCard"><span>Maintenance expenses</span><strong id="mntSumExpense">0 ETB</strong></article>
+                    </div>
+                </div>
+
+                <form class="admin-section-card admin-form-grid" id="mntTicketForm">
+                    <h2>Submit maintenance request</h2>
+                    <label>Issue title<input id="mntTitle" name="title" minlength="3" maxlength="120" placeholder="e.g. AC compressor failure" required></label>
+                    <label>Maintenance type<select id="mntType" name="maintenanceType" required>
+                        <option value="corrective">Corrective repair</option>
+                        <option value="emergency">Emergency repair</option>
+                        <option value="preventive">Preventive maintenance</option>
+                        <option value="inspection">Safety / technical inspection</option>
+                    </select></label>
+                    <label>Category<select id="mntCategory" name="issueCategory" required>
+                        <option value="plumbing">Plumbing</option>
+                        <option value="electrical">Electrical</option>
+                        <option value="hvac">HVAC / AC</option>
+                        <option value="furniture">Furniture &amp; fixtures</option>
+                        <option value="appliance">Appliance / TV / Fridge</option>
+                        <option value="structural">Structural / Doors / Windows</option>
+                        <option value="other">Other</option>
+                    </select></label>
+                    <label>Priority<select id="mntPriority" name="priority" required>
+                        <option value="normal">Normal</option>
+                        <option value="high">High</option>
+                        <option value="critical">Critical</option>
+                        <option value="low">Low</option>
+                    </select></label>
+                    <label>Room (optional)<select id="mntRoomId" name="roomId"><option value="">Common area / Non-room</option></select></label>
+                    <label>Equipment asset (optional)<select id="mntEquipmentId" name="equipmentId"><option value="">No linked equipment</option></select></label>
+                    <label>Location label (optional)<input id="mntLocation" name="locationLabel" maxlength="100" placeholder="Lobby, Kitchen, Floor 2..."></label>
+                    <label>Assign technician (optional)<select id="mntTechId" name="assignedStaffId"><option value="">Unassigned</option></select></label>
+                    <label>Scheduled date (optional)<input id="mntScheduledDate" name="scheduledDate" type="date"></label>
+                    <label>Estimated cost (ETB)<input id="mntEstimatedCost" name="estimatedCost" type="number" min="0" max="100000000" step="1" value="0" required></label>
+                    <label id="mntOfflineLabel"><input id="mntTakeOffline" name="takesRoomOffline" type="checkbox"> Take room offline (blocks guest booking &amp; check-in)</label>
+                    <label>Description<textarea id="mntDescription" name="description" maxlength="1000" rows="2" placeholder="Describe the fault or preventive checklist"></textarea></label>
+                    <button class="btn btn-primary" type="submit">Submit maintenance ticket</button>
+                    <p class="admin-message" id="mntTicketMessage" role="status" aria-live="polite"></p>
+                </form>
+
+                <div class="admin-section-card">
+                    <div class="admin-list-toolbar">
+                        <h2>Maintenance work orders</h2>
+                        <div class="admin-inline-form">
+                            <select id="mntFilterStatus" aria-label="Filter maintenance by status">
+                                <option value="">All statuses</option>
+                                <option value="open">Open</option>
+                                <option value="assigned">Assigned</option>
+                                <option value="in_progress">In progress</option>
+                                <option value="awaiting_parts">Awaiting parts</option>
+                                <option value="resolved">Resolved</option>
+                                <option value="closed">Closed</option>
+                                <option value="cancelled">Cancelled</option>
+                            </select>
+                            <select id="mntFilterPriority" aria-label="Filter maintenance by priority">
+                                <option value="">All priorities</option>
+                                <option value="critical">Critical</option>
+                                <option value="high">High</option>
+                                <option value="normal">Normal</option>
+                                <option value="low">Low</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="admin-card-list" id="mntTicketList"></div>
+                </div>
+
+                <form class="admin-section-card admin-form-grid" id="mntEquipmentForm" hidden>
+                    <h2>Register equipment &amp; preventive schedule</h2>
+                    <label>Asset code<input id="eqCode" name="assetCode" maxlength="20" placeholder="e.g. EQ-AC-201" required></label>
+                    <label>Equipment name<input id="eqName" name="name" minlength="2" maxlength="120" placeholder="Split AC Unit 201" required></label>
+                    <label>Category<select id="eqCategory" name="category" required>
+                        <option value="hvac">HVAC</option>
+                        <option value="plumbing">Plumbing</option>
+                        <option value="electrical">Electrical</option>
+                        <option value="kitchen_appliance">Kitchen appliance</option>
+                        <option value="elevator">Elevator</option>
+                        <option value="generator">Generator</option>
+                        <option value="furniture">Furniture</option>
+                        <option value="other">Other</option>
+                    </select></label>
+                    <label>Room (optional)<select id="eqRoomId" name="roomId"><option value="">Common / Utility asset</option></select></label>
+                    <label>Location label<input id="eqLocation" name="locationLabel" maxlength="100" placeholder="Room 201 / Roof / Basement"></label>
+                    <label>Serial number (optional)<input id="eqSerial" name="serialNumber" maxlength="80"></label>
+                    <label>Status<select id="eqStatus" name="status" required>
+                        <option value="operational">Operational</option>
+                        <option value="needs_service">Needs service</option>
+                        <option value="out_of_service">Out of service</option>
+                        <option value="retired">Retired</option>
+                    </select></label>
+                    <label>Last service date (optional)<input id="eqLastService" name="lastServiceDate" type="date"></label>
+                    <label>Next service date (optional)<input id="eqNextService" name="nextServiceDate" type="date"></label>
+                    <label>Service interval (days, optional)<input id="eqInterval" name="serviceIntervalDays" type="number" min="1" max="3650" placeholder="e.g. 90"></label>
+                    <button class="btn btn-primary" type="submit">Register equipment</button>
+                    <p class="admin-message" id="mntEquipmentMessage" role="status" aria-live="polite"></p>
+                </form>
+
+                <div class="admin-section-card" id="mntEquipmentCard" hidden>
+                    <div class="admin-list-toolbar">
+                        <h2>Equipment registry &amp; preventive service</h2>
+                        <button class="btn btn-outline" id="generatePreventiveBtn" type="button">Generate due preventive tickets</button>
+                    </div>
+                    <p class="admin-message" id="mntPreventiveMessage" role="status" aria-live="polite"></p>
+                    <div class="admin-card-list" id="mntEquipmentList"></div>
+                </div>
+
+                <div class="admin-section-card">
+                    <h2>Room &amp; equipment maintenance history</h2>
+                    <div class="admin-card-list" id="mntLogList"></div>
+                </div>
+            </section>
+
+            <section class="admin-panel" id="adminPanelRoomUnits" role="tabpanel" hidden>
+                <form class="admin-section-card admin-form-grid" id="roomUnitForm">
+                    <h2 id="roomUnitFormTitle">Add individual room number</h2>
+                    <label>Edit existing room<select id="roomUnitId" name="roomUnitId"><option value="">Add a new room</option></select></label>
+                    <label>Room number<input id="roomUnitNumber" name="roomNumber" maxlength="20" placeholder="e.g. 101" required></label>
+                    <label>Room type<select id="roomUnitType" name="roomType" required></select></label>
+                    <label>Floor<select id="roomUnitFloor" name="floor" required>
+                        <option value="First Floor">First Floor</option>
+                        <option value="Second Floor">Second Floor</option>
+                        <option value="Third Floor">Third Floor</option>
+                        <option value="Fourth Floor">Fourth Floor</option>
+                    </select></label>
+                    <label>Housekeeping status<select id="roomUnitHkStatus" name="housekeepingStatus" required>
+                        <option value="clean">Clean</option>
+                        <option value="dirty">Dirty</option>
+                        <option value="inspecting">Inspecting</option>
+                        <option value="maintenance">Maintenance</option>
+                    </select></label>
+                    <label>Room availability<select id="roomUnitActive" name="active"><option value="true">Active</option><option value="false">Inactive</option></select></label>
+                    <label>Assigned housekeeper (optional)<input id="roomUnitAssignedTo" name="assignedTo" maxlength="80" placeholder="Staff name"></label>
+                    <label>Notes (optional)<input id="roomUnitNotes" name="notes" maxlength="500" placeholder="e.g. Near elevator, balcony view"></label>
+                    <button class="btn btn-primary" id="roomUnitSubmit" type="submit">Add room</button>
+                    <p class="admin-message" id="roomUnitMessage" role="status" aria-live="polite"></p>
+                </form>
+                <div class="admin-section-card">
+                    <h2>Configured room numbers</h2>
+                    <p>Active, non-maintenance rooms automatically sync floor inventory counts for each room type.</p>
+                    <div class="admin-card-list" id="roomUnitList"></div>
+                </div>
+            </section>
+
+            <section class="admin-panel" id="adminPanelRooms" role="tabpanel" hidden>
+                <form class="admin-section-card admin-form-grid" id="roomForm">
+                    <h2>Room rates and inventory</h2>
+                    <label>Room type<select id="adminRoomType" name="roomType" required></select></label>
+                    <label>Nightly rate (ETB)<input id="adminNightlyRate" name="nightlyRate" type="number" min="1" max="10000000" step="1" required></label>
+                    <label>Guest capacity per room or bed<input id="adminCapacity" name="capacity" type="number" min="1" max="10" step="1" required></label>
+                    <label>Booking status<select id="adminRoomActive" name="active"><option value="true">Available for booking</option><option value="false">Unavailable</option></select></label>
+                    <h2>Inventory by floor</h2>
+                    <label>First Floor<input class="admin-inventory" data-floor="First Floor" type="number" min="0" max="300" step="1" required></label>
+                    <label>Second Floor<input class="admin-inventory" data-floor="Second Floor" type="number" min="0" max="300" step="1" required></label>
+                    <label>Third Floor<input class="admin-inventory" data-floor="Third Floor" type="number" min="0" max="300" step="1" required></label>
+                    <label>Fourth Floor<input class="admin-inventory" data-floor="Fourth Floor" type="number" min="0" max="300" step="1" required></label>
+                    <button class="btn btn-primary" type="submit">Save room settings</button>
+                    <p class="admin-message" id="roomMessage" role="status" aria-live="polite"></p>
+                </form>
+                <div class="admin-section-card">
+                    <h2>Configured room types</h2>
+                    <div class="admin-card-list" id="roomList"></div>
+                </div>
+            </section>
+
+            <section class="admin-panel" id="adminPanelMenu" role="tabpanel" hidden>
+                <form class="admin-section-card admin-form-grid" id="menuForm">
+                    <h2 id="menuFormTitle">Add restaurant food or drink</h2>
+                    <label>Edit existing item<select id="menuItemId" name="menuItemId"><option value="">Add a new item</option></select></label>
+                    <label>Menu type<select name="type" required><option value="food">Food</option><option value="drink">Drink</option></select></label>
+                    <label>Name<input name="name" minlength="2" maxlength="100" required></label>
+                    <label>Category<select name="category" required>
+                        <option>Ethiopian Breakfast</option><option>Ethiopian Traditional Food</option>
+                        <option>Lunch &amp; Dinner</option><option>Fast Food</option><option>Hot Drinks</option>
+                        <option>Fresh Juices</option><option>Cold Drinks</option><option>Special Drinks</option>
+                    </select></label>
+                    <label>Price (ETB)<input name="price" type="number" min="1" max="1000000" step="1" required></label>
+                    <label>Image URL (optional)<input name="image" type="url" maxlength="500" placeholder="https://…"></label>
+                    <label>Description<textarea name="description" minlength="2" maxlength="500" rows="3" required></textarea></label>
+                    <button class="btn btn-primary" id="menuSubmit" type="submit">Add menu item</button>
+                    <p class="admin-message" id="menuMessage" role="status" aria-live="polite"></p>
+                </form>
+                <div class="admin-section-card">
+                    <h2>Food and drinks</h2>
+                    <div class="admin-card-list" id="menuList"></div>
+                </div>
+            </section>
+
+            <section class="admin-panel" id="adminPanelOrders" role="tabpanel" hidden>
+                <div class="admin-section-card">
+                    <h2>Restaurant orders</h2>
+                    <div class="admin-card-list" id="orderList"></div>
+                </div>
+            </section>
+
+            <section class="admin-panel" id="adminPanelReviews" role="tabpanel" hidden>
+                <div class="admin-section-card">
+                    <h2>Review moderation</h2>
+                    <div class="admin-card-list" id="reviewList"></div>
+                </div>
+            </section>
+
+            <section class="admin-panel" id="adminPanelFinance" role="tabpanel" hidden>
+                <div class="admin-section-card">
+                    <div class="admin-list-toolbar">
+                        <h2>Financial &amp; occupancy report</h2>
+                        <form class="admin-inline-form" id="financeFilterForm">
+                            <input id="financeFrom" name="from" type="date" aria-label="Report start date" required>
+                            <input id="financeTo" name="to" type="date" aria-label="Report end date" required>
+                            <button class="btn btn-primary" type="submit">Apply range</button>
+                        </form>
+                    </div>
+                    <div class="admin-summary-grid" id="financeSummaryGrid">
+                        <article class="admin-summary-card"><span>Room collected</span><strong id="finRoomCollected">0 ETB</strong></article>
+                        <article class="admin-summary-card"><span>Restaurant collected</span><strong id="finRestaurantCollected">0 ETB</strong></article>
+                        <article class="admin-summary-card"><span>Expenses</span><strong id="finExpenses">0 ETB</strong></article>
+                        <article class="admin-summary-card"><span>Net profit / loss</span><strong id="finNetProfit">0 ETB</strong></article>
+                        <article class="admin-summary-card"><span>Refunds</span><strong id="finRefunds">0 ETB</strong></article>
+                        <article class="admin-summary-card"><span>Outstanding balance</span><strong id="finOutstanding">0 ETB</strong></article>
+                        <article class="admin-summary-card"><span>Booked room value</span><strong id="finBookedValue">0 ETB</strong></article>
+                        <article class="admin-summary-card"><span>Today’s occupancy</span><strong id="finOccupancy">0%</strong></article>
+                    </div>
+                    <div class="admin-card-list" id="financeCategoryList"></div>
+                </div>
+
+                <form class="admin-section-card admin-form-grid" id="expenseForm">
+                    <h2>Record hotel expense</h2>
+                    <label>Category<select name="category" required>
+                        <option value="Utilities">Utilities</option>
+                        <option value="Food & Beverage">Food &amp; Beverage</option>
+                        <option value="Housekeeping & Supplies">Housekeeping &amp; Supplies</option>
+                        <option value="Maintenance">Maintenance</option>
+                        <option value="Staff & Payroll">Staff &amp; Payroll</option>
+                        <option value="Marketing">Marketing</option>
+                        <option value="Other">Other</option>
+                    </select></label>
+                    <label>Expense title<input name="title" minlength="2" maxlength="120" required></label>
+                    <label>Amount (ETB)<input name="amount" type="number" min="1" max="100000000" step="1" required></label>
+                    <label>Date<input id="expenseDateInput" name="expenseDate" type="date" required></label>
+                    <label>Notes (optional)<input name="notes" maxlength="300"></label>
+                    <button class="btn btn-primary" type="submit">Save expense</button>
+                    <p class="admin-message" id="expenseMessage" role="status" aria-live="polite"></p>
+                </form>
+
+                <div class="admin-section-card">
+                    <h2>Recorded expenses</h2>
+                    <div class="admin-card-list" id="expenseList"></div>
+                </div>
+
+                <div class="admin-section-card">
+                    <h2>Recent staff audit log</h2>
+                    <div class="admin-card-list" id="auditLogList"></div>
+                </div>
+            </section>
+
+            <section class="admin-panel" id="adminPanelStaff" role="tabpanel" hidden>
+                <form class="admin-section-card admin-form-grid" id="staffForm">
+                    <h2>Add hotel staff account</h2>
+                    <label>Username<input id="staffUsername" name="username" minlength="3" maxlength="100" required></label>
+                    <label>Full name<input id="staffFullName" name="fullName" minlength="2" maxlength="80" required></label>
+                    <label>Role<select id="staffRole" name="role" required>
+                        <option value="reception">Reception</option>
+                        <option value="kitchen">Kitchen</option>
+                        <option value="housekeeping">Housekeeping</option>
+                        <option value="maintenance">Maintenance</option>
+                        <option value="manager">Manager</option>
+                    </select></label>
+                    <label>Password (8+ characters)<input id="staffPassword" name="password" type="password" minlength="8" maxlength="256" required></label>
+                    <button class="btn btn-primary" type="submit">Create staff account</button>
+                    <p class="admin-message" id="staffMessage" role="status" aria-live="polite"></p>
+                </form>
+                <div class="admin-section-card">
+                    <h2>Hotel staff accounts</h2>
+                    <div class="admin-card-list" id="staffList"></div>
+                </div>
+            </section>
+        </section>
+    </main>
+    <script src="/admin.js" defer></script>
+</body>
+</html>

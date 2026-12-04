@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="robots" content="noindex, nofollow">
+    <title>Customer Account | Aderavanta Grand Hotel</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Playfair+Display:wght@500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/style.css">
+</head>
+<body class="admin-page">
+    <main class="container admin-main">
+        <div class="account-topbar">
+            <a class="admin-home-link" id="accountHomeLink" href="/">← Aderavanta Grand Hotel</a>
+            <button class="language-toggle" id="accountLanguageToggle" type="button" aria-label="Switch language to Afaan Oromo">Afaan Oromo</button>
+        </div>
+
+        <header class="admin-heading">
+            <p class="section-label" id="accountLabel">GUEST PORTAL</p>
+            <h1 id="accountHeading">Customer Account</h1>
+            <p id="accountSubtitle">Sign in or create an account to manage your room reservations, booking history, and restaurant orders.</p>
+        </header>
+
+        <section class="account-auth-grid" id="customerAuthSection">
+            <form class="admin-login" id="customerLoginForm">
+                <h2 id="loginHeading">Customer Sign In</h2>
+                <p id="loginHelp">Access your reservations, cancellation requests, and restaurant orders.</p>
+                <label for="loginEmail" id="loginEmailLabel">Email address</label>
+                <input id="loginEmail" name="email" type="email" autocomplete="email" maxlength="254" required>
+                <label for="loginPassword" id="loginPasswordLabel">Password</label>
+                <input id="loginPassword" name="password" type="password" autocomplete="current-password" required>
+                <button class="btn btn-primary" id="loginSubmitBtn" type="submit">Sign in</button>
+                <p class="admin-message" id="customerLoginMessage" role="status" aria-live="polite"></p>
+            </form>
+
+            <form class="admin-login" id="customerRegisterForm">
+                <h2 id="registerHeading">Create Guest Account</h2>
+                <p id="registerHelp">Register once to save your stays and track restaurant orders easily.</p>
+                <label for="registerName" id="registerNameLabel">Full name</label>
+                <input id="registerName" name="fullName" type="text" autocomplete="name" minlength="2" maxlength="80" required>
+                <label for="registerEmail" id="registerEmailLabel">Email address</label>
+                <input id="registerEmail" name="email" type="email" autocomplete="email" maxlength="254" required>
+                <label for="registerPhone" id="registerPhoneLabel">Phone number</label>
+                <input id="registerPhone" name="phone" type="tel" autocomplete="tel" minlength="7" maxlength="20" placeholder="09XXXXXXXX" required>
+                <label for="registerPassword" id="registerPasswordLabel">Password (8+ characters)</label>
+                <input id="registerPassword" name="password" type="password" autocomplete="new-password" minlength="8" maxlength="256" required>
+                <button class="btn btn-primary" id="registerSubmitBtn" type="submit">Create account</button>
+                <p class="admin-message" id="customerRegisterMessage" role="status" aria-live="polite"></p>
+            </form>
+        </section>
+
+        <section class="admin-dashboard" id="customerDashboard" hidden>
+            <div class="admin-dashboard-toolbar">
+                <p id="customerSessionInfo">Signed in as guest.</p>
+                <div class="admin-actions">
+                    <a class="btn btn-outline" id="quickBookLink" href="/#booking">Book a room</a>
+                    <a class="btn btn-outline" id="quickOrderLink" href="/#restaurant-order">Order food</a>
+                    <button class="btn btn-outline admin-refresh" id="refreshCustomerPortal" type="button">Refresh</button>
+                    <button class="admin-logout" id="customerLogout" type="button">Sign out</button>
+                </div>
+            </div>
+            <p class="admin-message" id="customerDashboardMessage" role="status" aria-live="polite"></p>
+
+            <div class="admin-summary-grid">
+                <article class="admin-summary-card"><span id="sumTotalLabel">Total bookings</span><strong id="summaryTotalBookings">0</strong></article>
+                <article class="admin-summary-card"><span id="sumActiveLabel">Active / upcoming stays</span><strong id="summaryActiveBookings">0</strong></article>
+                <article class="admin-summary-card"><span id="sumHistoryLabel">Booking history</span><strong id="summaryPastBookings">0</strong></article>
+                <article class="admin-summary-card"><span id="sumOrdersLabel">Restaurant orders</span><strong id="summaryCustomerOrders">0</strong></article>
+            </div>
+
+            <div class="admin-tabs" role="tablist" aria-label="Customer dashboard">
+                <button class="admin-tab is-active" id="tabBookingsBtn" type="button" role="tab" aria-selected="true" data-customer-tab="bookings">My bookings &amp; history</button>
+                <button class="admin-tab" id="tabOrdersBtn" type="button" role="tab" aria-selected="false" data-customer-tab="orders">My orders</button>
+                <button class="admin-tab" id="tabProfileBtn" type="button" role="tab" aria-selected="false" data-customer-tab="profile">Profile &amp; password</button>
+            </div>
+
+            <section class="admin-panel" id="customerPanelBookings" role="tabpanel">
+                <div class="admin-section-card">
+                    <h2 id="activeBookingsHeading">Active &amp; upcoming reservations</h2>
+                    <div class="admin-card-list" id="activeBookingList"></div>
+                </div>
+                <div class="admin-section-card">
+                    <h2 id="pastBookingsHeading">Booking history</h2>
+                    <div class="admin-card-list" id="pastBookingList"></div>
+                </div>
+            </section>
+
+            <section class="admin-panel" id="customerPanelOrders" role="tabpanel" hidden>
+                <div class="admin-section-card">
+                    <h2 id="ordersHeading">My restaurant orders</h2>
+                    <div class="admin-card-list" id="customerOrderList"></div>
+                </div>
+            </section>
+
+            <section class="admin-panel" id="customerPanelProfile" role="tabpanel" hidden>
+                <form class="admin-section-card admin-form-grid" id="customerProfileForm">
+                    <h2 id="profileHeading">Personal information</h2>
+                    <label><span id="profileNameLabel">Full name</span><input id="profileFullName" name="fullName" minlength="2" maxlength="80" required></label>
+                    <label><span id="profilePhoneLabel">Phone number</span><input id="profilePhone" name="phone" minlength="7" maxlength="20" required></label>
+                    <label><span id="profileEmailLabel">Email address</span><input id="profileEmail" name="email" type="email" disabled></label>
+                    <button class="btn btn-primary" id="profileSaveBtn" type="submit">Save profile</button>
+                    <p class="admin-message" id="profileMessage" role="status" aria-live="polite"></p>
+                </form>
+
+                <form class="admin-section-card admin-form-grid" id="customerPasswordForm">
+                    <h2 id="passwordHeading">Change password</h2>
+                    <label><span id="currentPasswordLabel">Current password</span><input id="currentPassword" name="currentPassword" type="password" required></label>
+                    <label><span id="newPasswordLabel">New password (8+ characters)</span><input id="newPassword" name="newPassword" type="password" minlength="8" maxlength="256" required></label>
+                    <button class="btn btn-primary" id="passwordSaveBtn" type="submit">Update password</button>
+                    <p class="admin-message" id="passwordMessage" role="status" aria-live="polite"></p>
+                </form>
+            </section>
+        </section>
+    </main>
+    <script src="/account.js" defer></script>
+</body>
+</html>

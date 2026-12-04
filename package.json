@@ -1,0 +1,14 @@
+{
+  "name": "grand",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test server.test.js",
+    "test:integration": "node --test mysql.integration.test.js",
+    "chapa:check": "node scripts/chapa-sandbox-check.js"
+  },
+  "dependencies": {
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "mysql2": "^3.26.0"
+  }
+}
