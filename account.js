@@ -65,7 +65,13 @@ const oromoLabels = {
     passwordHeading: 'Jecha iccitii jijjiiraa',
     currentPasswordLabel: 'Jecha iccitii ammaa',
     newPasswordLabel: 'Jecha iccitii haaraa (arfiilee 8+)',
-    passwordSaveBtn: 'Jecha iccitii haaromsaa'
+    passwordSaveBtn: 'Jecha iccitii haaromsaa',
+    loungeBookTitle: 'Kutaa Biraa Kireeffadhaa',
+    loungeBookDesc: 'Argama kutaa ammaa ilaalaa turtii itti aanu gaafadhaa.',
+    loungeDiningTitle: 'Nyaataa fi Dhugaatii Hoteelaa',
+    loungeDiningDesc: 'Nyaata Aadaa fi dhugaatii mana keessatti ykn kutaa keessanitti ajajaa.',
+    loungeReviewTitle: 'Yaada Turtii Qoodaa',
+    loungeReviewDesc: 'Turtii xumurame madaalaa deebii hoteelaa ilaalaa.'
 };
 const englishLabels = {};
 Object.keys(oromoLabels).forEach(id => {

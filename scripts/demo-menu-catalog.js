@@ -17,7 +17,7 @@ const DEMO_MENU_ITEMS = [
         category: 'Ethiopian Breakfast',
         description: 'Warm torn flatbread tossed with spiced butter and berbere, served with fresh honey on the side.',
         price: 180,
-        image: 'https://images.unsplash.com/photo-1504674900247-0877df9cc836?auto=format&fit=crop&w=900&q=85'
+        image: '/menu-images/47a24ee7bb5729cb66cd379498b81ede.jpg'
     },
     {
         demoKey: 'demo-ful-medames',
@@ -26,7 +26,7 @@ const DEMO_MENU_ITEMS = [
         category: 'Ethiopian Breakfast',
         description: 'Slow-cooked fava beans finished with tomato, green chilli, lemon, and a warm roll.',
         price: 160,
-        image: 'https://images.unsplash.com/photo-1547592180-85f173990554?auto=format&fit=crop&w=900&q=85'
+        image: '/menu-images/5b5b6eb7f266f7ff1a35e5bf42275a40.jpg'
     },
     {
         demoKey: 'demo-doro-wat',
@@ -35,7 +35,7 @@ const DEMO_MENU_ITEMS = [
         category: 'Ethiopian Traditional Food',
         description: 'Tender chicken simmered in a rich berbere and onion sauce, served with injera and egg.',
         price: 420,
-        image: 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?auto=format&fit=crop&w=900&q=85'
+        image: '/menu-images/a53c83b705092f2ecaf2b4f044ea4e14.jpg'
     },
     {
         demoKey: 'demo-beyaynetu',
@@ -44,7 +44,7 @@ const DEMO_MENU_ITEMS = [
         category: 'Ethiopian Traditional Food',
         description: 'A colourful assortment of seasoned lentils and vegetables served on soft injera.',
         price: 360,
-        image: 'https://images.unsplash.com/photo-1512621776951-a57141f2eefd?auto=format&fit=crop&w=900&q=85'
+        image: '/menu-images/1f6dfe0bcf975498fecdfd9716addf09.jpg'
     },
     {
         demoKey: 'demo-siga-tibs',
@@ -53,7 +53,7 @@ const DEMO_MENU_ITEMS = [
         category: 'Lunch & Dinner',
         description: 'Sautéed beef cubes with onion, rosemary, and mild spice, served with seasonal sides.',
         price: 480,
-        image: 'https://images.unsplash.com/photo-1555939594-58d7cb561ad1?auto=format&fit=crop&w=900&q=85'
+        image: '/menu-images/eabe78f5cc8203e38e06e4568ba0e1c4.jpg'
     },
     {
         demoKey: 'demo-kitfo',
@@ -62,7 +62,7 @@ const DEMO_MENU_ITEMS = [
         category: 'Lunch & Dinner',
         description: 'Ethiopian-style minced beef seasoned with mitmita and clarified spiced butter.',
         price: 520,
-        image: 'https://images.unsplash.com/photo-1540189549336-e6e99c3679fe?auto=format&fit=crop&w=900&q=85'
+        image: '/menu-images/a0561580111d2409ca69db3823448c22.jpg'
     },
     {
         demoKey: 'demo-chicken-sandwich',
@@ -80,7 +80,7 @@ const DEMO_MENU_ITEMS = [
         category: 'Fast Food',
         description: 'A savoury vegetable patty with lettuce, tomato, and a tangy herb sauce.',
         price: 240,
-        image: 'https://images.unsplash.com/photo-1568901346375-23c9450c58cd?auto=format&fit=crop&w=900&q=85'
+        image: '/menu-images/dd67e48a142e148e229ebc71bcee3f9e.jpg'
     },
     {
         demoKey: 'demo-ethiopian-coffee',
@@ -89,7 +89,7 @@ const DEMO_MENU_ITEMS = [
         category: 'Hot Drinks',
         description: 'Freshly brewed Ethiopian coffee with a fragrant, gently roasted finish.',
         price: 80,
-        image: 'https://images.unsplash.com/photo-1495474472287-4d71bcdd2085?auto=format&fit=crop&w=900&q=85'
+        image: 'https://images.unsplash.com/photo-1793214069001-0dcba9e33b44?auto=format&fit=crop&w=900&q=85'
     },
     {
         demoKey: 'demo-spiced-tea',
@@ -107,7 +107,7 @@ const DEMO_MENU_ITEMS = [
         category: 'Fresh Juices',
         description: 'Ripe mango blended to order for a naturally sweet, refreshing juice.',
         price: 120,
-        image: 'https://images.unsplash.com/photo-1600271886742-f049cd451bba?auto=format&fit=crop&w=900&q=85'
+        image: 'https://images.unsplash.com/photo-1546173159-315724a31696?auto=format&fit=crop&w=900&q=85'
     },
     {
         demoKey: 'demo-avocado-smoothie',
@@ -116,7 +116,7 @@ const DEMO_MENU_ITEMS = [
         category: 'Fresh Juices',
         description: 'Creamy avocado blended fresh with a touch of honey and chilled milk.',
         price: 140,
-        image: 'https://images.unsplash.com/photo-1553530666-ba11a7da3888?auto=format&fit=crop&w=900&q=85'
+        image: 'https://images.unsplash.com/photo-1654084767590-a38c7f0f5bd3?auto=format&fit=crop&w=900&q=85'
     },
     {
         demoKey: 'demo-still-water',
@@ -134,7 +134,7 @@ const DEMO_MENU_ITEMS = [
         category: 'Cold Drinks',
         description: 'A cold, sparkling soft drink served over ice with a citrus wedge.',
         price: 55,
-        image: 'https://images.unsplash.com/photo-1544145945-f90425340c7e?auto=format&fit=crop&w=900&q=85'
+        image: 'https://images.unsplash.com/photo-1773188243488-702914547143?auto=format&fit=crop&w=900&h=600&crop=bottom&q=85'
     },
     {
         demoKey: 'demo-citrus-cooler',
@@ -152,7 +152,7 @@ const DEMO_MENU_ITEMS = [
         category: 'Special Drinks',
         description: 'Chilled coffee blended with milk and a gentle hint of cardamom.',
         price: 170,
-        image: 'https://images.unsplash.com/photo-1572490122747-3968b75cc699?auto=format&fit=crop&w=900&q=85'
+        image: 'https://images.unsplash.com/photo-1461023058943-07fcbe16d735?auto=format&fit=crop&w=900&q=85'
     }
 ];
 

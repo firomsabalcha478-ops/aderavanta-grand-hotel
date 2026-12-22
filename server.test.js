@@ -6807,10 +6807,11 @@ test('Phase 9 UI/UX transformation: design tokens, unique photography, sidebar, 
     const accountHtml = fs.readFileSync(path.join(__dirname, 'account.html'), 'utf8');
     const reviewsHtml = fs.readFileSync(path.join(__dirname, 'reviews.html'), 'utf8');
 
-    assert.match(css, /--navy:\s*#101B2D/);
-    assert.match(css, /--gold:\s*#C6A15B/);
-    assert.match(css, /--warm-white:\s*#F8F6F1/);
+    assert.match(css, /--navy:\s*#10243A/);
+    assert.match(css, /--gold:\s*#C9A45C/);
+    assert.match(css, /--warm-white:\s*#FAF9F6/);
     assert.match(css, /--charcoal:\s*#252525/);
+    assert.match(css, /--soft-gray:\s*#F1F2F4/);
     assert.match(css, /--success:\s*#198754/);
     assert.match(css, /--danger:\s*#B91C1C/);
     assert.match(css, /--info:\s*#1D4ED8/);
@@ -6842,4 +6843,319 @@ test('Phase 9 UI/UX transformation: design tokens, unique photography, sidebar, 
     assert.match(accountHtml, /id="toggleRegisterPassword"/);
     assert.match(accountHtml, /class="admin-summary-grid customer-summary-grid"/);
     assert.match(reviewsHtml, /class="nav-book"/);
+});
+
+test('Phase 10 security headers, CSP, CORS/Origin CSRF blocking, webhook exemption, and malformed cookie resilience', async () => {
+    const origEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    adminSessions.set('p10-csrftest', {
+        expiresAt: Date.now() + 60000,
+        lastActivityAt: Date.now(),
+        user: { id: 1, username: 'p10mgr', fullName: 'Manager', role: 'manager' }
+    });
+    try {
+        const homeRes = await fetch(`${baseUrl}/`);
+        assert.equal(homeRes.status, 200);
+        const csp = homeRes.headers.get('content-security-policy') || '';
+        assert.match(csp, /default-src 'self'/);
+        assert.match(csp, /object-src 'none'/);
+        assert.match(csp, /frame-ancestors 'self'/);
+        assert.equal(homeRes.headers.get('x-content-type-options'), 'nosniff');
+        assert.equal(homeRes.headers.get('x-frame-options'), 'SAMEORIGIN');
+        assert.equal(homeRes.headers.get('strict-transport-security'), 'max-age=31536000; includeSubDomains');
+        assert.equal(homeRes.headers.get('cross-origin-opener-policy'), 'same-origin');
+
+        const blockedPost = await fetch(`${baseUrl}/api/admin/logout`, {
+            method: 'POST',
+            headers: {
+                Origin: 'https://evil.example',
+                Cookie: 'agh_admin_session=p10-csrftest'
+            }
+        });
+        assert.equal(blockedPost.status, 403);
+
+        const blockedNullOrigin = await fetch(`${baseUrl}/api/admin/overview`, {
+            headers: {
+                Origin: 'null',
+                Cookie: 'agh_admin_session=p10-csrftest'
+            }
+        });
+        assert.equal(blockedNullOrigin.status, 403);
+
+        const malformedCookie = await fetch(`${baseUrl}/api/admin/session`, {
+            headers: { Cookie: 'agh_admin_session=%E0%A4%A; agh_customer_session=%E0%A4%A' }
+        });
+        assert.equal(malformedCookie.status, 200);
+        assert.deepEqual(await malformedCookie.json(), { authenticated: false });
+
+        const webhookBypass = await fetch(`${baseUrl}/api/payments/chapa/webhook`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Origin: 'https://api.chapa.co'
+            },
+            body: JSON.stringify({ tx_ref: 'AGHCHAPA-TEST' })
+        });
+        assert.notEqual(webhookBypass.status, 403);
+    } finally {
+        adminSessions.delete('p10-csrftest');
+        if (origEnv === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = origEnv;
+    }
+});
+
+test('Phase 10 password complexity, session idle timeout, and session token rotation', async () => {
+    const originalExecute = db.execute;
+    adminSessions.set('p10-mgr-pw', {
+        expiresAt: Date.now() + 60000,
+        lastActivityAt: Date.now(),
+        user: { id: 1, username: 'p10mgr', fullName: 'Manager', role: 'manager' }
+    });
+    adminSessions.set('p10-idle-expired', {
+        expiresAt: Date.now() + 60000,
+        lastActivityAt: Date.now() - (3 * 60 * 60 * 1000),
+        user: { id: 2, username: 'p10rec', fullName: 'Reception', role: 'reception' }
+    });
+    customerSessions.set('p10-cust-idle', {
+        expiresAt: Date.now() + 60000,
+        lastActivityAt: Date.now() - (7 * 60 * 60 * 1000),
+        customer: { id: 55, fullName: 'Idle Guest', email: 'idle@example.com', phone: '0911223344' }
+    });
+
+    db.execute = async () => {
+        throw new Error('Weak password requests should fail validation before DB query');
+    };
+    try {
+        for (const weakPw of ['12345678', 'password', 'aaaaaaaa']) {
+            const custReg = await fetch(`${baseUrl}/api/customer/register`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    fullName: 'Guest Name',
+                    email: 'weak.pass@example.com',
+                    phone: '+251911223344',
+                    password: weakPw
+                })
+            });
+            assert.equal(custReg.status, 400);
+
+            const staffCreate = await fetch(`${baseUrl}/api/admin/staff`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Cookie: 'agh_admin_session=p10-mgr-pw' },
+                body: JSON.stringify({
+                    username: 'weak_staff_1',
+                    fullName: 'Weak Staff',
+                    role: 'reception',
+                    password: weakPw
+                })
+            });
+            assert.equal(staffCreate.status, 400);
+        }
+
+        const idleAdmin = await fetch(`${baseUrl}/api/admin/overview`, {
+            headers: { Cookie: 'agh_admin_session=p10-idle-expired' }
+        });
+        assert.equal(idleAdmin.status, 401);
+        assert.equal(adminSessions.has('p10-idle-expired'), false);
+
+        const idleCustomer = await fetch(`${baseUrl}/api/customer/bookings`, {
+            headers: { Cookie: 'agh_customer_session=p10-cust-idle' }
+        });
+        assert.equal(idleCustomer.status, 401);
+        assert.equal(customerSessions.has('p10-cust-idle'), false);
+
+        const origAdminUser = process.env.ADMIN_USERNAME;
+        const origAdminPw = process.env.ADMIN_PASSWORD;
+        process.env.ADMIN_USERNAME = 'p10_rotate_mgr';
+        process.env.ADMIN_PASSWORD = 'RotateStrongPassword2026!';
+        try {
+            adminSessions.set('p10-old-token', {
+                expiresAt: Date.now() + 60000,
+                lastActivityAt: Date.now(),
+                user: { id: null, username: 'p10_rotate_mgr', fullName: 'Manager', role: 'manager' }
+            });
+            const relogin = await fetch(`${baseUrl}/api/admin/login`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Cookie: 'agh_admin_session=p10-old-token'
+                },
+                body: JSON.stringify({
+                    username: 'p10_rotate_mgr',
+                    password: 'RotateStrongPassword2026!'
+                })
+            });
+            assert.equal(relogin.status, 200);
+            assert.equal(adminSessions.has('p10-old-token'), false, 'Old session token must be invalidated upon login');
+            const newCookie = relogin.headers.get('set-cookie') || '';
+            assert.match(newCookie, /agh_admin_session=[a-f0-9]{64}/);
+        } finally {
+            if (origAdminUser === undefined) delete process.env.ADMIN_USERNAME;
+            else process.env.ADMIN_USERNAME = origAdminUser;
+            if (origAdminPw === undefined) delete process.env.ADMIN_PASSWORD;
+            else process.env.ADMIN_PASSWORD = origAdminPw;
+        }
+    } finally {
+        adminSessions.delete('p10-mgr-pw');
+        adminSessions.delete('p10-idle-expired');
+        customerSessions.delete('p10-cust-idle');
+        db.execute = originalExecute;
+    }
+});
+
+test('Phase 10 SQL injection guards, XSS payload handling, health readiness, and Chapa production HTTPS enforcement', async () => {
+    const originalQuery = db.query;
+    const originalExecute = db.execute;
+    const origEnv = process.env.NODE_ENV;
+    const origAppBase = process.env.APP_BASE_URL;
+    const origChapaSecret = process.env.CHAPA_SECRET_KEY;
+    const origFetch = chapaClient.fetch;
+    const origGetConnection = db.getConnection;
+
+    db.query = async () => [[{ healthy: 1 }], []];
+    try {
+        const healthOk = await fetch(`${baseUrl}/api/health`);
+        assert.equal(healthOk.status, 200);
+        assert.deepEqual(await healthOk.json(), { status: 'ok', database: 'connected' });
+
+        db.query = async () => { throw new Error('Simulated connection drop'); };
+        const healthFail = await fetch(`${baseUrl}/api/health`);
+        assert.equal(healthFail.status, 503);
+        assert.deepEqual(await healthFail.json(), { status: 'degraded', database: 'disconnected' });
+
+        process.env.NODE_ENV = 'production';
+        db.query = async () => [[{ 1: 1 }], []];
+        const prodTestDb = await fetch(`${baseUrl}/api/test-db`);
+        assert.equal(prodTestDb.status, 200);
+        const testDbBody = await prodTestDb.json();
+        assert.equal(testDbBody.databaseTime, undefined, 'Production /api/test-db must not expose raw database timestamp to anonymous callers');
+        delete process.env.NODE_ENV;
+
+        const sqliAvail = await fetch(`${baseUrl}/api/booking-availability?roomType=Standard%20Room' OR '1'='1&checkIn=2027-02-01&checkOut=2027-02-02&roomCount=1`);
+        assert.equal(sqliAvail.status, 400);
+
+        let observedLookupParams = null;
+        db.execute = async (sql, params) => {
+            observedLookupParams = { sql: String(sql), params };
+            return [[], []];
+        };
+        const sqliLookup = await fetch(`${baseUrl}/api/bookings/status`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ bookingReference: "AGH-1' OR 1=1--", phone: '0911223344' })
+        });
+        assert.equal(sqliLookup.status, 404);
+        assert.ok(observedLookupParams && observedLookupParams.sql.includes('WHERE booking_reference = ?'));
+        assert.deepEqual(observedLookupParams.params, ["AGH-1' OR 1=1--"]);
+
+        process.env.NODE_ENV = 'production';
+        process.env.APP_BASE_URL = 'http://insecure.example.com';
+        process.env.CHAPA_SECRET_KEY = 'CHASECK_LIVE-example';
+        let capturedInitBody = null;
+        chapaClient.fetch = async (url, opts) => {
+            capturedInitBody = JSON.parse(opts.body);
+            return new Response(JSON.stringify({
+                status: 'success',
+                data: { checkout_url: 'https://checkout.chapa.co/checkout/payment/test-https' }
+            }), { status: 200 });
+        };
+        customerSessions.set('p10-chapa-https', {
+            expiresAt: Date.now() + 60000,
+            lastActivityAt: Date.now(),
+            customer: { id: 88, fullName: '<script>alert(1)</script>', email: 'p10chapa@example.com', phone: '+251911223344' }
+        });
+        db.getConnection = async () => ({
+            beginTransaction: async () => {},
+            commit: async () => {},
+            rollback: async () => {},
+            release: () => {},
+            execute: async sql => {
+                const q = String(sql);
+                if (q.includes('FROM agh_bookings b')) return [[{ id: 10, bookingReference: 'AGH-P10', status: 'pending', totalPrice: 2000 }], []];
+                if (q.includes('FROM agh_payments')) return [[{ totalPaid: 0, totalRefunded: 0 }], []];
+                return [[], []];
+            }
+        });
+        db.execute = async () => [[], []];
+
+        const initRes = await fetch(`${baseUrl}/api/customer/payments/chapa/init`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: 'agh_customer_session=p10-chapa-https' },
+            body: JSON.stringify({ bookingReference: 'AGH-P10' })
+        });
+        assert.equal(initRes.status, 201);
+        assert.ok(capturedInitBody.callback_url.startsWith('https://'), 'Production Chapa callback_url must enforce HTTPS');
+        assert.ok(capturedInitBody.return_url.startsWith('https://'), 'Production Chapa return_url must enforce HTTPS');
+    } finally {
+        customerSessions.delete('p10-chapa-https');
+        chapaClient.fetch = origFetch;
+        db.getConnection = origGetConnection;
+        db.query = originalQuery;
+        db.execute = originalExecute;
+        if (origEnv === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = origEnv;
+        if (origAppBase === undefined) delete process.env.APP_BASE_URL;
+        else process.env.APP_BASE_URL = origAppBase;
+        if (origChapaSecret === undefined) delete process.env.CHAPA_SECRET_KEY;
+        else process.env.CHAPA_SECRET_KEY = origChapaSecret;
+    }
+});
+
+test('Phase 11 luxury UI/UX redesign preserves security, adds hotel amenities, concierge lounge, SVG favicons, and zero inline scripts', () => {
+    const css = fs.readFileSync(path.join(__dirname, 'style.css'), 'utf8');
+    const htmlFiles = ['index.html', 'reviews.html', 'account.html', 'admin.html', 'admin-login.html'];
+    for (const file of htmlFiles) {
+        const html = fs.readFileSync(path.join(__dirname, file), 'utf8');
+        assert.match(html, /rel="icon" type="image\/svg\+xml"/, `${file} must include SVG favicon to prevent 404`);
+        assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)[^>]*>[\s\S]*?\S/, `${file} must not add inline scripts blocked by CSP`);
+    }
+
+    const indexHtml = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+    const accountHtml = fs.readFileSync(path.join(__dirname, 'account.html'), 'utf8');
+    const accountJs = fs.readFileSync(path.join(__dirname, 'account.js'), 'utf8');
+    const adminJs = fs.readFileSync(path.join(__dirname, 'admin.js'), 'utf8');
+
+    assert.match(indexHtml, /class="hero-credentials"/);
+    assert.match(indexHtml, /class="room-amenities"/);
+    assert.match(indexHtml, /class="booking-concierge-hours"/);
+    assert.match(indexHtml, /id="roomQuickViewAmenities"/);
+    assert.match(accountHtml, /class="customer-lounge-actions"/);
+    assert.match(accountJs, /loungeBookTitle/);
+    assert.match(adminJs, /#10243A/);
+    assert.match(adminJs, /#C9A45C/);
+    assert.match(css, /\.customer-lounge-actions/);
+});
+
+test('Phase 11.5 ultra-luxury enhancements preserve security, translations, and responsive layout hooks', () => {
+    const css = fs.readFileSync(path.join(__dirname, 'style.css'), 'utf8');
+    const indexHtml = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+    const indexJs = fs.readFileSync(path.join(__dirname, 'index.js'), 'utf8');
+    const accountHtml = fs.readFileSync(path.join(__dirname, 'account.html'), 'utf8');
+    const adminHtml = fs.readFileSync(path.join(__dirname, 'admin.html'), 'utf8');
+
+    assert.match(indexHtml, /class="hero-eyebrow-rule"/);
+    assert.match(indexHtml, /class="pool-highlights"/);
+    assert.match(indexHtml, /class="signature-spaces-grid"/);
+    assert.match(indexHtml, /class="gallery-item"/);
+    assert.match(indexHtml, /id="foodMenuSearchLabel"/);
+    assert.match(indexHtml, /id="foodMenuSearch"/);
+    assert.match(indexJs, /#sigSpaceReceptionTitle/);
+    assert.match(indexJs, /#foodMenuSearchLabel/);
+    assert.match(accountHtml, /class="lounge-card-icon"/);
+    assert.match(adminHtml, /class="admin-tab-icon"/);
+    assert.match(css, /PHASE 11\.5/);
+    assert.match(css, /prefers-reduced-motion:\s*reduce/);
+});
+
+test('Phase 11.7 homepage visual accuracy replaces coastal imagery and preserves bilingual Adama hospitality hooks', () => {
+    const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+    const js = fs.readFileSync(path.join(__dirname, 'index.js'), 'utf8');
+    const css = fs.readFileSync(path.join(__dirname, 'style.css'), 'utf8');
+
+    assert.doesNotMatch(html, /photo-1540541338287-41700207dee6/, 'Coastal infinity-pool photo must not be used');
+    assert.doesNotMatch(html, /photo-1566073771259-6a8506099945/, 'Coastal resort exterior photo must not be used');
+    assert.match(html, /class="hero-image"[\s\S]*?photo-1564501049412-61c2a3083791/);
+    assert.match(html, /id="heroCredDesk"[^>]*>Adama, Ethiopia/);
+    assert.match(js, /#heroCredDesk/);
+    assert.match(css, /PHASE 11\.7/);
 });

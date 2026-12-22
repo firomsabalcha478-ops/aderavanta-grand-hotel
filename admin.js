@@ -208,7 +208,7 @@ function buildOverviewSvgBars(items, maxValue) {
         track.setAttribute('width', '210');
         track.setAttribute('height', '14');
         track.setAttribute('rx', '7');
-        track.setAttribute('fill', '#EAEAEA');
+        track.setAttribute('fill', '#F1F2F4');
 
         const ratio = Math.min(1, Math.max(0, Math.abs(item.value || 0) / safeMax));
         const bar = document.createElementNS(ns, 'rect');
@@ -217,12 +217,12 @@ function buildOverviewSvgBars(items, maxValue) {
         bar.setAttribute('width', String(Math.max(item.value ? 6 : 0, Math.round(ratio * 210))));
         bar.setAttribute('height', '14');
         bar.setAttribute('rx', '7');
-        bar.setAttribute('fill', item.color || '#101B2D');
+        bar.setAttribute('fill', item.color || '#10243A');
 
         const valText = document.createElementNS(ns, 'text');
         valText.setAttribute('x', '360');
         valText.setAttribute('y', String(y + 15));
-        valText.setAttribute('fill', '#101B2D');
+        valText.setAttribute('fill', '#10243A');
         valText.setAttribute('font-size', '12');
         valText.setAttribute('font-weight', '700');
         valText.textContent = item.display || String(item.value || 0);
@@ -240,8 +240,8 @@ function renderOverviewCharts(overview) {
             { label: 'Available Rooms', value: Number(overview.availableRooms || 0), color: '#198754' },
             { label: 'Occupied Rooms', value: Number(overview.occupiedRooms || 0), color: '#1D4ED8' },
             { label: 'Dirty / Maint.', value: Number(overview.dirtyRooms || 0) + Number(overview.maintenanceRooms || 0), color: '#B45309' },
-            { label: 'Confirmed Stays', value: Number(overview.confirmedBookings || 0), color: '#C6A15B' },
-            { label: 'Pending Stays', value: Number(overview.pendingBookings || 0), color: '#101B2D' }
+            { label: 'Confirmed Stays', value: Number(overview.confirmedBookings || 0), color: '#C9A45C' },
+            { label: 'Pending Stays', value: Number(overview.pendingBookings || 0), color: '#10243A' }
         ];
         opsWrap.replaceChildren(buildOverviewSvgBars(items, Math.max(total, overview.totalBookings || 1)));
     }
@@ -257,7 +257,7 @@ function renderOverviewCharts(overview) {
                     label: 'Month Revenue',
                     value: Number(overview.revenueSummary.monthNetRevenue || 0),
                     display: formatEtb(overview.revenueSummary.monthNetRevenue),
-                    color: '#101B2D'
+                    color: '#10243A'
                 },
                 {
                     label: 'Month Expenses',
@@ -275,7 +275,7 @@ function renderOverviewCharts(overview) {
                     label: 'Total Net Profit',
                     value: Number(overview.profitSummary.totalNetProfit || 0),
                     display: formatEtb(overview.profitSummary.totalNetProfit),
-                    color: '#C6A15B'
+                    color: '#C9A45C'
                 }
             ];
             finWrap.replaceChildren(buildOverviewSvgBars(items));

@@ -105,10 +105,18 @@ const chapaClient = {
 };
 const adminSessions = new Map();
 const loginAttempts = new Map();
+const adminAccountAttempts = new Map();
 const customerSessions = new Map();
 const customerLoginAttempts = new Map();
+const customerAccountAttempts = new Map();
 const lookupAttempts = new Map();
+const publicMutationAttempts = new Map();
 const recentBookingIdempotency = new Map();
+
+const ADMIN_SESSION_TTL_MS = 8 * 60 * 60 * 1000;
+const ADMIN_SESSION_IDLE_MS = 2 * 60 * 60 * 1000;
+const CUSTOMER_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const CUSTOMER_SESSION_IDLE_MS = 6 * 60 * 60 * 1000;
 
 const db = mysql.createPool({
     host: process.env.DB_HOST,
@@ -119,6 +127,8 @@ const db = mysql.createPool({
     waitForConnections: true,
     connectionLimit: 10,
     queueLimit: 0,
+    connectTimeout: 10000,
+    enableKeepAlive: true,
     charset: 'utf8mb4',
     dateStrings: true,
     decimalNumbers: true,
@@ -130,13 +140,79 @@ if (process.env.NODE_ENV === 'production' || process.env.TRUST_PROXY === 'true')
     app.set('trust proxy', 1);
 }
 app.use(function setSecurityHeaders(req, res, next) {
-    res.set({
+    const headers = {
+        'Content-Security-Policy': [
+            "default-src 'self'",
+            "script-src 'self'",
+            "style-src 'self' https://fonts.googleapis.com 'unsafe-inline'",
+            "font-src 'self' https://fonts.gstatic.com data:",
+            "img-src 'self' https://images.unsplash.com data: blob:",
+            "connect-src 'self'",
+            "frame-src https://www.google.com https://maps.google.com",
+            "form-action 'self' https://checkout.chapa.co",
+            "frame-ancestors 'self'",
+            "object-src 'none'",
+            "base-uri 'self'"
+        ].join('; '),
         'X-Content-Type-Options': 'nosniff',
         'Referrer-Policy': 'strict-origin-when-cross-origin',
         'X-Frame-Options': 'SAMEORIGIN',
-        'Permissions-Policy': 'camera=(), microphone=(), geolocation=()'
-    });
+        'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+        'Cross-Origin-Opener-Policy': 'same-origin',
+        'X-DNS-Prefetch-Control': 'off',
+        'Vary': 'Origin'
+    };
+    if (process.env.NODE_ENV === 'production') {
+        headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains';
+    }
+    res.set(headers);
     if (req.path.startsWith('/api/')) res.set('Cache-Control', 'no-store');
+    next();
+});
+app.use(function enforceOriginAndCsrf(req, res, next) {
+    if (req.path === '/api/payments/chapa/webhook') return next();
+    const rawOrigin = req.get('origin');
+    const rawReferer = req.get('referer');
+    const host = (req.get('host') || '').trim();
+    if (!rawOrigin && !rawReferer) return next();
+
+    const allowedOrigins = new Set();
+    if (host) {
+        allowedOrigins.add(`http://${host}`);
+        allowedOrigins.add(`https://${host}`);
+    }
+    const appBase = (process.env.APP_BASE_URL || '').trim();
+    if (appBase) {
+        try {
+            allowedOrigins.add(new URL(appBase).origin);
+        } catch (error) {
+            // Ignore invalid optional APP_BASE_URL
+        }
+    }
+
+    const extractOrigin = value => {
+        if (!value || value === 'null') return null;
+        try {
+            return new URL(value).origin;
+        } catch (error) {
+            return null;
+        }
+    };
+
+    const isMutation = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method);
+    const isProtectedGet = req.path.startsWith('/api/admin') || req.path.startsWith('/api/customer');
+
+    if (rawOrigin !== undefined) {
+        const origin = extractOrigin(rawOrigin);
+        if ((isMutation || isProtectedGet) && (!origin || !allowedOrigins.has(origin))) {
+            return res.status(403).json({ error: 'Cross-origin request rejected.' });
+        }
+    } else if (isMutation && rawReferer) {
+        const refOrigin = extractOrigin(rawReferer);
+        if (!refOrigin || !allowedOrigins.has(refOrigin)) {
+            return res.status(403).json({ error: 'Cross-site request rejected.' });
+        }
+    }
     next();
 });
 app.use(express.json({
@@ -1040,7 +1116,34 @@ function readCookie(req, name) {
     const cookies = req.headers.cookie || '';
     const entry = cookies.split(';').map(value => value.trim())
         .find(value => value.startsWith(`${name}=`));
-    return entry ? decodeURIComponent(entry.slice(name.length + 1)) : '';
+    if (!entry) return '';
+    try {
+        return decodeURIComponent(entry.slice(name.length + 1));
+    } catch (error) {
+        return '';
+    }
+}
+
+const WEAK_PASSWORDS = new Set([
+    'password', 'password1', 'password123', '12345678', '123456789', '1234567890',
+    'qwertyui', 'qwerty123', 'admin123', 'admin1234', 'letmein1', 'welcome1', 'aderavanta'
+]);
+
+function validStrongPassword(password) {
+    if (typeof password !== 'string' || password.length < 8 || password.length > 256) return false;
+    const trimmed = password.trim();
+    if (trimmed.length < 8 || WEAK_PASSWORDS.has(trimmed.toLowerCase())) return false;
+    if (/^(.)\1+$/.test(password)) return false;
+    const classes = [
+        /[a-z]/.test(password),
+        /[A-Z]/.test(password),
+        /[0-9]/.test(password),
+        /[^A-Za-z0-9]/.test(password)
+    ].filter(Boolean).length;
+    if (password.length >= 12) {
+        return classes >= 2 || new Set(password).size >= 6;
+    }
+    return classes >= 2;
 }
 
 function adminConfigured() {
@@ -1073,22 +1176,25 @@ function verifyPassword(password, storedHash) {
     }
 }
 
-function readSessionFromMap(req, cookieName, sessionMap) {
+function readSessionFromMap(req, cookieName, sessionMap, idleTimeoutMs = 0) {
     const sessionId = readCookie(req, cookieName);
     const session = sessionMap.get(sessionId);
-    if (!sessionId || !session || session.expiresAt <= Date.now()) {
+    const now = Date.now();
+    if (!sessionId || !session || session.expiresAt <= now ||
+        (idleTimeoutMs > 0 && session.lastActivityAt && (now - session.lastActivityAt > idleTimeoutMs))) {
         if (sessionId) sessionMap.delete(sessionId);
         return null;
     }
+    session.lastActivityAt = now;
     return { sessionId, ...session };
 }
 
 function getSession(req) {
-    return readSessionFromMap(req, 'agh_admin_session', adminSessions);
+    return readSessionFromMap(req, 'agh_admin_session', adminSessions, ADMIN_SESSION_IDLE_MS);
 }
 
 function getCustomerSession(req) {
-    return readSessionFromMap(req, 'agh_customer_session', customerSessions);
+    return readSessionFromMap(req, 'agh_customer_session', customerSessions, CUSTOMER_SESSION_IDLE_MS);
 }
 
 function setSessionCookie(res, cookieName, sessionId, maxAgeMs) {
@@ -1126,6 +1232,33 @@ function checkRateLimit(attemptMap, ip, maxAttempts = 8) {
     attempt.count += 1;
     attemptMap.set(ip, attempt);
     return true;
+}
+
+function enforceRateLimit(res, attemptMap, key, maxAttempts, message) {
+    const now = Date.now();
+    const existing = attemptMap.get(key);
+    const allowed = checkRateLimit(attemptMap, key, maxAttempts);
+    if (!allowed) {
+        const retryAfter = existing
+            ? Math.max(1, Math.ceil((existing.startedAt + 15 * 60 * 1000 - now) / 1000))
+            : 900;
+        res.set('Retry-After', String(retryAfter));
+        fail(res, 429, message);
+        return false;
+    }
+    return true;
+}
+
+function logSecurityEvent(eventType, details = {}) {
+    const safeDetails = { ...details };
+    delete safeDetails.password;
+    delete safeDetails.secret;
+    delete safeDetails.token;
+    console.info(JSON.stringify({
+        securityEvent: eventType,
+        timestamp: new Date().toISOString(),
+        ...safeDetails
+    }));
 }
 
 function pruneExpiredSessions(sessionMap) {
@@ -1304,19 +1437,32 @@ async function getAvailability(roomType, checkIn, checkOut, floor, executor = db
     };
 }
 
+function publicAssetOptions() {
+    return process.env.NODE_ENV === 'production'
+        ? { maxAge: '1h', immutable: false }
+        : { maxAge: 0 };
+}
+
 app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
 app.get('/index.html', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
-app.get('/style.css', (req, res) => res.sendFile(path.join(__dirname, 'style.css')));
-app.get('/index.js', (req, res) => res.sendFile(path.join(__dirname, 'index.js')));
+app.get('/style.css', (req, res) => res.sendFile(path.join(__dirname, 'style.css'), publicAssetOptions()));
+app.get('/index.js', (req, res) => res.sendFile(path.join(__dirname, 'index.js'), publicAssetOptions()));
 app.get('/reviews', (req, res) => res.sendFile(path.join(__dirname, 'reviews.html')));
-app.get('/reviews.js', (req, res) => res.sendFile(path.join(__dirname, 'reviews.js')));
-app.get('/account', (req, res) => res.sendFile(path.join(__dirname, 'account.html')));
-app.get('/account.js', (req, res) => res.sendFile(path.join(__dirname, 'account.js')));
+app.get('/reviews.js', (req, res) => res.sendFile(path.join(__dirname, 'reviews.js'), publicAssetOptions()));
+app.get('/account', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.sendFile(path.join(__dirname, 'account.html'));
+});
+app.get('/account.js', (req, res) => res.sendFile(path.join(__dirname, 'account.js'), publicAssetOptions()));
 app.get('/menu-images/:filename', (req, res, next) => {
     if (!/^[a-f0-9]{32}\.(?:jpg|png|webp)$/.test(req.params.filename)) {
         return res.sendStatus(404);
     }
-    res.set('Cache-Control', 'public, max-age=31536000, immutable');
+    res.set({
+        'Cache-Control': 'public, max-age=31536000, immutable',
+        'Content-Security-Policy': "default-src 'none'",
+        'Cross-Origin-Resource-Policy': 'same-origin'
+    });
     res.sendFile(path.join(menuImageDirectory, req.params.filename), error => {
         if (!error) return;
         if (error.status === 404 && !res.headersSent) return res.sendStatus(404);
@@ -1346,7 +1492,24 @@ app.get('/admin.js', requireAdmin, (req, res) => {
     res.sendFile(path.join(__dirname, 'admin.js'));
 });
 
+app.get('/api/health', async (req, res) => {
+    try {
+        await db.query('SELECT 1 AS healthy');
+        res.json({ status: 'ok', database: 'connected' });
+    } catch (error) {
+        res.status(503).json({ status: 'degraded', database: 'disconnected' });
+    }
+});
+
 app.get('/api/test-db', async (req, res, next) => {
+    if (process.env.NODE_ENV === 'production' && !getSession(req)) {
+        try {
+            await db.query('SELECT 1');
+            return res.json({ success: true });
+        } catch (error) {
+            return next(error);
+        }
+    }
     try {
         const [rows] = await db.query('SELECT NOW() AS currentTime');
         res.json({ success: true, databaseTime: rows[0].currentTime });
@@ -1399,6 +1562,9 @@ app.get('/api/booking-availability', async (req, res, next) => {
 });
 
 app.post('/api/bookings', async (req, res, next) => {
+    if (!enforceRateLimit(res, publicMutationAttempts, `booking:${req.ip}`, 60, 'Too many booking attempts. Please wait a few minutes and try again.')) {
+        return;
+    }
     const body = req.body;
     if (!validCustomerData(body)) return fail(res, 400, 'Check the booking details and try again.');
     const nights = stayLength(body.checkIn, body.checkOut);
@@ -1690,6 +1856,9 @@ app.get('/api/food', (req, res, next) => getMenuItems('food', res, next));
 app.get('/api/drinks', (req, res, next) => getMenuItems('drink', res, next));
 
 app.post('/api/orders', async (req, res, next) => {
+    if (!enforceRateLimit(res, publicMutationAttempts, `order:${req.ip}`, 60, 'Too many order attempts. Please wait a few minutes and try again.')) {
+        return;
+    }
     const body = req.body;
     if (!body) {
         return fail(res, 400, 'Check the restaurant order details and try again.');
@@ -2006,10 +2175,12 @@ app.post('/api/customer/reviews', requireCustomer, async (req, res, next) => {
     }
 });
 
-function createCustomerSession(res, customer) {
+function createCustomerSession(res, customer, previousSessionId = '') {
+    if (previousSessionId) customerSessions.delete(previousSessionId);
     pruneExpiredSessions(customerSessions);
     const sessionId = crypto.randomBytes(32).toString('hex');
-    const maxAgeMs = 24 * 60 * 60 * 1000;
+    const maxAgeMs = CUSTOMER_SESSION_TTL_MS;
+    const now = Date.now();
     const publicCustomer = {
         id: Number(customer.id),
         fullName: customer.fullName,
@@ -2017,7 +2188,8 @@ function createCustomerSession(res, customer) {
         phone: customer.phone
     };
     customerSessions.set(sessionId, {
-        expiresAt: Date.now() + maxAgeMs,
+        expiresAt: now + maxAgeMs,
+        lastActivityAt: now,
         customer: publicCustomer
     });
     setSessionCookie(res, 'agh_customer_session', sessionId, maxAgeMs);
@@ -2025,10 +2197,13 @@ function createCustomerSession(res, customer) {
 }
 
 app.post('/api/customer/register', async (req, res, next) => {
+    if (!enforceRateLimit(res, publicMutationAttempts, `register:${req.ip}`, 30, 'Too many registration attempts. Try again later.')) {
+        return;
+    }
     const { fullName, email, phone, password } = req.body || {};
     if (!stringValue(fullName, 2, 80) || !validEmail(email) || !validPhone(phone || '') ||
-        typeof password !== 'string' || password.length < 8 || password.length > 256) {
-        return fail(res, 400, 'Provide your full name, valid email, phone number, and a password (8+ characters).');
+        !validStrongPassword(password)) {
+        return fail(res, 400, 'Provide your full name, valid email, phone number, and a stronger password (8+ characters with letters and numbers or symbols).');
     }
     const normalizedEmail = email.trim().toLowerCase();
     try {
@@ -2049,7 +2224,7 @@ app.post('/api/customer/register', async (req, res, next) => {
             fullName: fullName.trim(),
             email: normalizedEmail,
             phone: phone.trim()
-        });
+        }, readCookie(req, 'agh_customer_session'));
         res.status(201).json({ authenticated: true, customer });
     } catch (error) {
         if (isDuplicateEntryError(error)) {
@@ -2060,26 +2235,32 @@ app.post('/api/customer/register', async (req, res, next) => {
 });
 
 app.post('/api/customer/login', async (req, res, next) => {
-    if (!checkRateLimit(customerLoginAttempts, req.ip)) {
-        return fail(res, 429, 'Too many sign-in attempts. Try again later.');
+    if (!enforceRateLimit(res, customerLoginAttempts, req.ip, 8, 'Too many sign-in attempts. Try again later.')) {
+        return;
     }
     const { email, password } = req.body || {};
     if (!validEmail(email) || typeof password !== 'string' || !password) {
         return fail(res, 401, 'Invalid email or password.');
+    }
+    const normalizedEmail = email.trim().toLowerCase();
+    if (!enforceRateLimit(res, customerAccountAttempts, normalizedEmail, 10, 'Too many sign-in attempts. Try again later.')) {
+        return;
     }
     try {
         const [rows] = await db.execute(
             `SELECT id, full_name AS fullName, email, phone,
                     password_hash AS passwordHash, is_active AS active
              FROM agh_customers WHERE LOWER(email) = ? LIMIT 1`,
-            [email.trim().toLowerCase()]
+            [normalizedEmail]
         );
         const account = rows[0];
         if (!account || !Boolean(account.active) || !verifyPassword(password, account.passwordHash)) {
+            logSecurityEvent('customer_login_failed', { ip: req.ip, account: normalizedEmail });
             return fail(res, 401, 'Invalid email or password.');
         }
         customerLoginAttempts.delete(req.ip);
-        const customer = createCustomerSession(res, account);
+        customerAccountAttempts.delete(normalizedEmail);
+        const customer = createCustomerSession(res, account, readCookie(req, 'agh_customer_session'));
         res.json({ authenticated: true, customer });
     } catch (error) {
         next(error);
@@ -2120,8 +2301,8 @@ app.patch('/api/customer/profile', requireCustomer, async (req, res, next) => {
 app.patch('/api/customer/password', requireCustomer, async (req, res, next) => {
     const { currentPassword, newPassword } = req.body || {};
     if (typeof currentPassword !== 'string' || !currentPassword ||
-        typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 256) {
-        return fail(res, 400, 'Enter your current password and a new password (8+ characters).');
+        !validStrongPassword(newPassword)) {
+        return fail(res, 400, 'Enter your current password and a stronger new password (8+ characters with letters and numbers or symbols).');
     }
     try {
         const [rows] = await db.execute(
@@ -2668,11 +2849,12 @@ function splitGuestName(fullName) {
 }
 
 function resolveAppBaseUrl(req) {
+    const isProd = process.env.NODE_ENV === 'production';
     const configured = (process.env.APP_BASE_URL || '').trim();
     if (configured) {
         try {
             const parsed = new URL(configured);
-            if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+            if (isProd ? parsed.protocol === 'https:' : (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
                 return parsed.origin;
             }
         } catch (error) {
@@ -2681,7 +2863,7 @@ function resolveAppBaseUrl(req) {
     }
     const host = (req.get('host') || '').trim();
     const safeHost = /^[A-Za-z0-9.-]+(:\d{1,5})?$/.test(host) ? host : `127.0.0.1:${PORT}`;
-    const proto = req.protocol === 'https' ? 'https' : 'http';
+    const proto = isProd ? 'https' : (req.protocol === 'https' ? 'https' : 'http');
     return `${proto}://${safeHost}`;
 }
 
@@ -3352,14 +3534,18 @@ app.post('/api/payments/chapa/webhook', async (req, res, next) => {
 });
 
 app.post('/api/admin/login', async (req, res, next) => {
-    if (!checkRateLimit(loginAttempts, req.ip)) {
-        return fail(res, 429, 'Too many sign-in attempts. Try again later.');
+    if (!enforceRateLimit(res, loginAttempts, req.ip, 8, 'Too many sign-in attempts. Try again later.')) {
+        return;
     }
 
     const { username, password } = req.body || {};
     if (typeof username !== 'string' || typeof password !== 'string' ||
         !username.trim() || !password) {
         return fail(res, 401, 'Invalid administrator credentials.');
+    }
+    const normalizedUsername = username.trim().toLowerCase();
+    if (!enforceRateLimit(res, adminAccountAttempts, normalizedUsername, 10, 'Too many sign-in attempts. Try again later.')) {
+        return;
     }
 
     const safeCompare = (actual, expected) => {
@@ -3406,22 +3592,29 @@ app.post('/api/admin/login', async (req, res, next) => {
     }
 
     if (!staffUser) {
+        logSecurityEvent('admin_login_failed', { ip: req.ip, username: normalizedUsername });
         return fail(res, 401, 'Invalid administrator credentials.');
     }
 
     loginAttempts.delete(req.ip);
+    adminAccountAttempts.delete(normalizedUsername);
+    const prevAdminToken = readCookie(req, 'agh_admin_session');
+    if (prevAdminToken) adminSessions.delete(prevAdminToken);
     pruneExpiredSessions(adminSessions);
     const sessionId = crypto.randomBytes(32).toString('hex');
+    const now = Date.now();
     adminSessions.set(sessionId, {
-        expiresAt: Date.now() + 8 * 60 * 60 * 1000,
+        expiresAt: now + ADMIN_SESSION_TTL_MS,
+        lastActivityAt: now,
         user: staffUser
     });
+    logSecurityEvent('admin_login_success', { ip: req.ip, username: staffUser.username, role: staffUser.role });
     res.cookie('agh_admin_session', sessionId, {
         httpOnly: true,
         secure: process.env.NODE_ENV === 'production',
         sameSite: 'strict',
         path: '/',
-        maxAge: 8 * 60 * 60 * 1000
+        maxAge: ADMIN_SESSION_TTL_MS
     });
     res.json({
         authenticated: true,
@@ -3661,9 +3854,8 @@ app.get('/api/admin/staff', requireRole('manager'), async (req, res, next) => {
 app.post('/api/admin/staff', requireRole('manager'), async (req, res, next) => {
     const { username, fullName, role, password } = req.body || {};
     if (!validUsername(username) || !stringValue(fullName, 2, 80) ||
-        !staffRoles.includes(role) || typeof password !== 'string' ||
-        password.length < 8 || password.length > 256) {
-        return fail(res, 400, 'Provide a valid username, full name, role, and password (8+ characters).');
+        !staffRoles.includes(role) || !validStrongPassword(password)) {
+        return fail(res, 400, 'Provide a valid username, full name, role, and strong password (8+ characters with letters and numbers or symbols).');
     }
     try {
         const [existing] = await db.execute(
@@ -3693,9 +3885,8 @@ app.patch('/api/admin/staff/:id', requireRole('manager'), async (req, res, next)
     const { fullName, role, active, password } = req.body || {};
     if (!Number.isSafeInteger(id) || id < 1 || !stringValue(fullName, 2, 80) ||
         !staffRoles.includes(role) || typeof active !== 'boolean' ||
-        (password !== undefined && password !== '' &&
-            (typeof password !== 'string' || password.length < 8 || password.length > 256))) {
-        return fail(res, 400, 'Provide valid staff details, role, active state, and optional password (8+ characters).');
+        (password !== undefined && password !== '' && !validStrongPassword(password))) {
+        return fail(res, 400, 'Provide valid staff details, role, active state, and optional strong password (8+ characters).');
     }
     if (req.staffUser.id === id && (!active || role !== 'manager')) {
         return fail(res, 409, 'You cannot deactivate or demote your own active manager account.');
@@ -9632,7 +9823,7 @@ async function start() {
     assertDatabaseConfiguration(process.env);
     await createSchema();
     await runMigrations();
-    listenApplication(() => {
+    const server = listenApplication(() => {
         console.log(`Aderavanta Hotel Server running on port ${PORT}`);
         if (!adminConfigured()) {
             console.warn('Admin dashboard is disabled until ADMIN_USERNAME and ADMIN_PASSWORD are configured.');
@@ -9647,6 +9838,20 @@ async function start() {
             console.warn(chapaSandboxGuardError());
         }
     });
+    const shutdown = signal => {
+        console.info(`Received ${signal}; shutting down Aderavanta Hotel Server gracefully.`);
+        server.close(async () => {
+            try {
+                await db.end();
+            } catch (error) {
+                // Ignore pool shutdown error during exit
+            }
+            process.exit(0);
+        });
+    };
+    process.once('SIGTERM', () => shutdown('SIGTERM'));
+    process.once('SIGINT', () => shutdown('SIGINT'));
+    return server;
 }
 
 if (require.main === module) {

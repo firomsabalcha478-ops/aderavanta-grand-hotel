@@ -59,7 +59,7 @@ test('demo menu catalog includes each required category and only valid database-
     assert.equal(new Set(DEMO_MENU_ITEMS.map(item => item.demoKey)).size, DEMO_MENU_ITEMS.length);
     DEMO_MENU_ITEMS.forEach(item => {
         assert.ok(item.price > 0 && Number.isFinite(item.price));
-        assert.match(item.image, /^https:\/\/images\.unsplash\.com\//);
+        assert.match(item.image, /^(?:https:\/\/images\.unsplash\.com\/|\/menu-images\/[a-f0-9]{32}\.(?:jpg|png|webp)$)/);
     });
 });
 

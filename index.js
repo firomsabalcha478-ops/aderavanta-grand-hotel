@@ -1542,6 +1542,9 @@ const afaanOromoTranslations = [
     ['.hero-description', "Daldalaaf yoo imaltan, maatii keessan wajjin boqottan, yookaan Adaamaa daawwattan, turtii keessan yaadatamaa akka ta'uuf isin gargaarra."],
     ['.hero-buttons .btn-primary', "Turtii Keessan Kireeffadhaa"],
     ['.hero-buttons .btn-outline', "Kutaa Keenya Ilaalaa"],
+    ['#heroCredDesk', "Adaamaa, Itoophiyaa · Simannaa Sa'aatii 24"],
+    ['#heroCredHours', "Seensa 14:00 · Ba'umsa 12:00"],
+    ['#heroCredLive', "Argama Kutaa fi Nyaata Kallattii"],
     ['#about .section-label', "WAA'EE HOTEELLA KEENYAA"],
     ['#about h2', "Aderavanta Grand Hotel Baga Nagaan Dhuftan"],
     ['#floors .section-heading .section-label', "GAMOO HOTEELICHAA"],
@@ -1577,6 +1580,8 @@ const afaanOromoTranslations = [
     ['label[for="statusBookingPhone"]', "Lakkoofsa bilbilaa"],
     ['#pool .pool-content h2', "Boolii"],
     ['#dining .dining-content h2', "Nyaataa fi Dhugaatii"],
+    ['#menuDemoPricingNotice', "Gatii agarsiisaa misoomaa: gatiin ETB asitti tarreeffaman fakkeenya yeroo gabaabaati; gatii hoteelaa idilee miti."],
+    ['#foodMenuSearchLabel', "Menyuu keessaa barbaadaa"],
     ['#restaurantOrderTitle', "Ajaja Nyaataa Keessan"],
     ['#orderCartTitle', "Cuunfaa Ajajaa"],
     ['#foodOrderForm h4', "Odeeffannoo Ajaja Nyaataa"],
@@ -1592,6 +1597,15 @@ const afaanOromoTranslations = [
     ['label[for="statusOrderPhone"]', "Lakkoofsa bilbilaa"],
     ['#orderStatusForm button[type="submit"]', "Ajaja Ilaalaa"],
     ['#services', "Tajaajiloota Keenya"],
+    ['#sigSpaceReceptionTag', "Tajaajila Sa'aatii 24"],
+    ['#sigSpaceReceptionTitle', "Simannaa fi Gargaarsa Keessummootaa"],
+    ['#sigSpaceReceptionDesc', "Qindoomina simannaa sa'aatii 24, seensa sa'aatii 14:00 irraa eegalee fi deeggarsa turtii dhuunfaa."],
+    ['#sigSpaceConfTag', "Daldalaa fi Walgahii"],
+    ['#sigSpaceConfTitle', "Kutaalee Walgahii fi Koonfaransii"],
+    ['#sigSpaceConfDesc', "Bakka qulqulluu walgahii hojii, marii dhuunfaa fi sagantaalee gammachuu Adaamaa keessatti qophaa'an."],
+    ['#sigSpaceLoungeTag', "Boqonnaa Tasgabbaa'aa"],
+    ['#sigSpaceLoungeTitle', "Laawunjii Hoteelaa fi Bakka Boqonnaa"],
+    ['#sigSpaceLoungeDesc', "Iddoowwan boqonnaa keessummootaa, bakka taa'umsaa fi boqonnaa boolii tasgabbaa'aa."],
     ['#reviewsTitle', "Yaada fi Madaallii Keessummootaa"],
     ['#reviews .section-heading > p:not(.section-label)', "Muuxannoo dhugaa keessummootaa dubbisaa; turtii keessan Aderavanta keessatti taasiftan waliin qoodaa."],
     ['#reviews .reviews-actions a:first-child', "Yaada hunda dubbisaa"],
@@ -1649,7 +1663,8 @@ function setSiteLanguage(language) {
         [document.getElementById("phone"), "09XXXXXXXX"],
         [document.getElementById("email"), "example@gmail.com"],
         [document.getElementById("requests"), "Gaaffii dabalataa asitti barreessaa…"],
-        [document.getElementById("roomSearch"), "“Maatii” ykn “Deluxe” yaalaa"]
+        [document.getElementById("roomSearch"), "“Maatii” ykn “Deluxe” yaalaa"],
+        [document.getElementById("foodMenuSearch"), "Nyaataa fi dhugaatii barbaadaa"]
     ];
     placeholders.forEach(function ([element, oromoText]) {
         if (!element) return;
@@ -1794,6 +1809,7 @@ fetch("/api/customer/session", { credentials: "same-origin" })
     const quickImg = document.getElementById("roomQuickViewImg");
     const quickTag = document.getElementById("roomQuickViewTag");
     const quickDesc = document.getElementById("roomQuickViewDesc");
+    const quickAmenities = document.getElementById("roomQuickViewAmenities");
     const quickRate = document.getElementById("roomQuickViewRate");
     const quickAvail = document.getElementById("roomQuickViewAvailability");
     const quickBookBtn = document.getElementById("roomQuickViewBookBtn");
@@ -1819,6 +1835,14 @@ fetch("/api/customer/session", { credentials: "same-origin" })
         }
         if (quickTag) quickTag.textContent = tag?.textContent || "";
         if (quickDesc) quickDesc.textContent = desc?.textContent || "";
+        if (quickAmenities) {
+            quickAmenities.replaceChildren();
+            card.querySelectorAll(".room-amenities li").forEach(li => {
+                const clone = document.createElement("li");
+                clone.textContent = li.textContent;
+                quickAmenities.appendChild(clone);
+            });
+        }
         if (quickRate) quickRate.textContent = rate?.textContent || "";
         if (quickAvail) quickAvail.textContent = avail?.textContent || "";
         if (quickBookBtn) quickBookBtn.setAttribute("data-room", roomName);

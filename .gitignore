@@ -1,15 +1,13 @@
 .env
+.env.local
+.env.production
+.env.*.local
 node_modules/
 uploads/menu/
+*.sql
+*.dump
 
 # Separate projects
 /ClientVault/
 /firomsa balcha protofolio/
 /firomsa-balcha-portfolio/
-
-# Separate projects
-/ClientVault/
-/firomsa balcha protofolio/
-/firomsa-balcha-portfolio/
-
-/ClientVault/
