@@ -1,7 +1,11 @@
 const crypto = require('crypto');
+const fs = require('node:fs/promises');
 const path = require('path');
 const express = require('express');
 const mysql = require('mysql2/promise');
+const { inventoryPhase6Migration, inventoryPhase53Migration } = require('./inventory-schema');
+const { registerInventoryRoutes } = require('./inventory');
+const { MENU_CATEGORIES: menuCategories } = require('./scripts/demo-menu-catalog');
 require('dotenv').config();
 
 const app = express();
@@ -16,18 +20,58 @@ const roomTypes = [
     'Family Room',
     'Shared Bed Space'
 ];
-const menuCategories = [
-    'Ethiopian Breakfast',
-    'Ethiopian Traditional Food',
-    'Lunch & Dinner',
-    'Fast Food',
-    'Hot Drinks',
-    'Fresh Juices',
-    'Cold Drinks',
-    'Special Drinks'
+
+function isDemoDataMode() {
+    return process.env.NODE_ENV === 'development' &&
+        process.env.DB_NAME === 'hotel_reservation_dev' &&
+        process.env.DEMO_DATA_MODE === 'true' &&
+        ['localhost', '127.0.0.1', '::1'].includes((process.env.DB_HOST || '').toLowerCase());
+}
+
+function assertDatabaseTarget(environment) {
+    if (environment.NODE_ENV === 'development' &&
+        (environment.DB_HOST !== 'localhost' ||
+            environment.DB_NAME !== 'hotel_reservation_dev' ||
+            environment.DEMO_DATA_MODE !== 'true')) {
+        throw new Error(
+            'Development mode requires DB_HOST=localhost, DB_NAME=hotel_reservation_dev, and DEMO_DATA_MODE=true.'
+        );
+    }
+    if (environment.NODE_ENV === 'production' &&
+        (environment.DB_NAME === 'hotel_reservation_dev' || environment.DEMO_DATA_MODE === 'true')) {
+        throw new Error('Production mode cannot use the development database or demo-data mode.');
+    }
+}
+
+function assertDatabaseConfiguration(environment = process.env) {
+    if (!['development', 'production'].includes(environment.NODE_ENV)) {
+        throw new Error('Set NODE_ENV explicitly to development or production.');
+    }
+    assertDatabaseTarget(environment);
+    if (!environment.DB_HOST || !environment.DB_USER || !environment.DB_NAME ||
+        environment.DB_PASSWORD === undefined) {
+        throw new Error('Set DB_HOST, DB_USER, DB_PASSWORD, and DB_NAME in the environment.');
+    }
+    return true;
+}
+
+function listenApplication(onListening, environment = process.env) {
+    if (environment.NODE_ENV === 'development') {
+        return app.listen(PORT, '127.0.0.1', onListening);
+    }
+    return app.listen(PORT, onListening);
+}
+
+if (process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'production') {
+    assertDatabaseTarget(process.env);
+}
+
+const staffRoles = [
+    'manager', 'reception', 'kitchen', 'housekeeping', 'maintenance',
+    'inventory_manager', 'storekeeper', 'purchasing_officer', 'accountant'
 ];
-const staffRoles = ['manager', 'reception', 'kitchen', 'housekeeping', 'maintenance'];
-const housekeepingStatuses = ['clean', 'dirty', 'inspecting', 'maintenance'];
+const housekeepingStatuses = ['clean', 'dirty', 'cleaning', 'inspecting', 'maintenance', 'out_of_service'];
+const operationalRoomStatuses = ['available', 'reserved', 'occupied', 'cleaning', 'maintenance', 'out_of_service'];
 const housekeepingTaskTypes = ['checkout_clean', 'stayover_clean', 'deep_clean', 'inspection'];
 const housekeepingTaskPriorities = ['low', 'normal', 'high', 'urgent'];
 const housekeepingTaskStatuses = ['pending', 'in_progress', 'awaiting_inspection', 'completed', 'cancelled'];
@@ -39,7 +83,22 @@ const equipmentCategories = ['hvac', 'plumbing', 'electrical', 'kitchen_applianc
 const equipmentStatuses = ['operational', 'needs_service', 'out_of_service', 'retired'];
 const paymentMethods = ['Cash at hotel', 'Telebirr', 'CBE Birr', 'Bank transfer', 'Card', 'PayPal', 'Chapa'];
 const expenseCategories = ['Utilities', 'Food & Beverage', 'Housekeeping & Supplies', 'Maintenance', 'Staff & Payroll', 'Marketing', 'Other'];
+const otherIncomeCategories = ['Event & Banquet', 'Spa & Wellness', 'Laundry Service', 'Airport Shuttle', 'Conference Hall', 'Parking & Misc', 'Other'];
 const chapaIntentStatuses = ['pending', 'paid', 'failed', 'cancelled', 'expired'];
+const notificationCategories = ['booking', 'payment', 'order', 'review', 'inventory', 'system'];
+
+function computeFinanceHash(payload) {
+    return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
+function compactNotificationDedupKey(rawKey) {
+    if (rawKey === undefined || rawKey === null || rawKey === '') return null;
+    const text = String(rawKey).trim();
+    if (!text) return null;
+    if (text.length <= 80) return text;
+    return `${text.slice(0, 60)}:${crypto.createHash('sha256').update(text).digest('hex').slice(0, 19)}`;
+}
+const MAX_RESTAURANT_SPECIAL_INSTRUCTIONS_LENGTH = 500;
 const chapaClient = {
     baseUrl: process.env.CHAPA_BASE_URL || 'https://api.chapa.co/v1',
     fetch: (...args) => globalThis.fetch(...args)
@@ -49,6 +108,7 @@ const loginAttempts = new Map();
 const customerSessions = new Map();
 const customerLoginAttempts = new Map();
 const lookupAttempts = new Map();
+const recentBookingIdempotency = new Map();
 
 const db = mysql.createPool({
     host: process.env.DB_HOST,
@@ -149,12 +209,17 @@ function createSchema() {
             name VARCHAR(100) NOT NULL,
             description VARCHAR(500) NOT NULL,
             category VARCHAR(60) NOT NULL,
-            price INT UNSIGNED NOT NULL,
+            price DECIMAL(12,2) UNSIGNED NOT NULL,
             image VARCHAR(500) NOT NULL DEFAULT '',
             is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            is_available BOOLEAN NOT NULL DEFAULT TRUE,
+            is_demo BOOLEAN NOT NULL DEFAULT FALSE,
+            demo_key VARCHAR(60) NULL,
             created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-            KEY ix_agh_menu_type_active (item_type, is_active)
+            KEY ix_agh_menu_category (category),
+            KEY ix_agh_menu_type_active (item_type, is_active, is_available),
+            UNIQUE KEY uq_agh_menu_demo_key (demo_key)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
         `CREATE TABLE IF NOT EXISTS agh_restaurant_orders (
             id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -164,7 +229,8 @@ function createSchema() {
             service_type VARCHAR(20) NOT NULL,
             room_number VARCHAR(12) NOT NULL DEFAULT '',
             table_number SMALLINT UNSIGNED NULL,
-            total_price BIGINT UNSIGNED NOT NULL,
+            special_instructions VARCHAR(500) NULL,
+            total_price DECIMAL(22,2) UNSIGNED NOT NULL,
             status VARCHAR(20) NOT NULL DEFAULT 'pending',
             created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -175,8 +241,9 @@ function createSchema() {
             order_id BIGINT UNSIGNED NOT NULL,
             menu_item_id BIGINT UNSIGNED NULL,
             item_name VARCHAR(100) NOT NULL,
-            unit_price INT UNSIGNED NOT NULL,
+            unit_price DECIMAL(12,2) UNSIGNED NOT NULL,
             quantity TINYINT UNSIGNED NOT NULL,
+            KEY ix_agh_order_item_menu (menu_item_id),
             CONSTRAINT fk_agh_order_item_order FOREIGN KEY (order_id)
                 REFERENCES agh_restaurant_orders (id) ON DELETE CASCADE
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
@@ -483,7 +550,287 @@ const schemaMigrations = [
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
             );
         }
-    }
+    },
+    inventoryPhase6Migration,
+    {
+        version: '20261204_004_restaurant_menu_management',
+        description: 'Add managed restaurant categories, availability, demo markers, and decimal prices',
+        async up(executor, helpers) {
+            await executor.query(
+                `CREATE TABLE IF NOT EXISTS agh_menu_categories (
+                    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                    name VARCHAR(60) NOT NULL UNIQUE,
+                    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+            );
+            await helpers.ensureColumn(
+                executor,
+                'agh_menu_items',
+                'is_available',
+                'BOOLEAN NOT NULL DEFAULT TRUE'
+            );
+            await helpers.ensureColumn(
+                executor,
+                'agh_menu_items',
+                'is_demo',
+                'BOOLEAN NOT NULL DEFAULT FALSE'
+            );
+            await helpers.ensureColumn(executor, 'agh_menu_items', 'demo_key', 'VARCHAR(60) NULL');
+            await helpers.ensureIndex(
+                executor,
+                'agh_menu_items',
+                'uq_agh_menu_demo_key',
+                'UNIQUE KEY uq_agh_menu_demo_key (demo_key)'
+            );
+            await helpers.ensureIndex(
+                executor,
+                'agh_menu_items',
+                'ix_agh_menu_category',
+                'KEY ix_agh_menu_category (category)'
+            );
+            await helpers.ensureIndex(
+                executor,
+                'agh_restaurant_order_items',
+                'ix_agh_order_item_menu',
+                'KEY ix_agh_order_item_menu (menu_item_id)'
+            );
+            await executor.query(
+                'ALTER TABLE agh_menu_items MODIFY COLUMN price DECIMAL(12,2) UNSIGNED NOT NULL'
+            );
+            await executor.query(
+                'ALTER TABLE agh_restaurant_orders MODIFY COLUMN total_price DECIMAL(22,2) UNSIGNED NOT NULL'
+            );
+            await executor.query(
+                'ALTER TABLE agh_restaurant_order_items MODIFY COLUMN unit_price DECIMAL(12,2) UNSIGNED NOT NULL'
+            );
+            await executor.query(
+                `INSERT IGNORE INTO agh_menu_categories (name)
+                 SELECT DISTINCT category FROM agh_menu_items WHERE category <> ''`
+            );
+            for (const category of menuCategories) {
+                await executor.execute(
+                    'INSERT IGNORE INTO agh_menu_categories (name) VALUES (?)',
+                    [category]
+                );
+            }
+        }
+    },
+    {
+        version: '20261204_005_restaurant_order_special_instructions',
+        description: 'Add optional special instructions to restaurant orders',
+        async up(executor, helpers) {
+            await helpers.ensureColumn(
+                executor,
+                'agh_restaurant_orders',
+                'special_instructions',
+                'VARCHAR(500) NULL'
+            );
+        }
+    },
+    {
+        version: '20261204_006_customer_feedback_reviews',
+        description: 'Extend reviews with verified stays, category ratings, and hotel responses',
+        async up(executor, helpers) {
+            for (const [columnName, definition] of [
+                ['customer_id', 'BIGINT UNSIGNED NULL'],
+                ['booking_id', 'BIGINT UNSIGNED NULL'],
+                ['cleanliness_rating', 'TINYINT UNSIGNED NULL'],
+                ['service_rating', 'TINYINT UNSIGNED NULL'],
+                ['food_rating', 'TINYINT UNSIGNED NULL'],
+                ['admin_response', 'VARCHAR(1000) NULL'],
+                ['responded_at', 'DATETIME NULL']
+            ]) {
+                await helpers.ensureColumn(executor, 'agh_reviews', columnName, definition);
+            }
+            await helpers.ensureIndex(
+                executor,
+                'agh_reviews',
+                'uq_agh_reviews_booking',
+                'UNIQUE KEY uq_agh_reviews_booking (booking_id)'
+            );
+            await helpers.ensureIndex(
+                executor,
+                'agh_reviews',
+                'ix_agh_reviews_customer_created',
+                'KEY ix_agh_reviews_customer_created (customer_id, created_at)'
+            );
+            await helpers.ensureForeignKey(
+                executor,
+                'agh_reviews',
+                'fk_agh_reviews_customer',
+                'FOREIGN KEY (customer_id) REFERENCES agh_customers (id) ON DELETE SET NULL'
+            );
+            await helpers.ensureForeignKey(
+                executor,
+                'agh_reviews',
+                'fk_agh_reviews_booking',
+                'FOREIGN KEY (booking_id) REFERENCES agh_bookings (id) ON DELETE SET NULL'
+            );
+        }
+    },
+    {
+        version: '20261206_007_phase8_integration',
+        description: 'Add notifications table, room-service booking link, and other-income ledger columns for Phase 8',
+        async up(executor, helpers) {
+            await executor.query(
+                `CREATE TABLE IF NOT EXISTS agh_notifications (
+                    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                    recipient_scope VARCHAR(20) NOT NULL,
+                    target_role VARCHAR(64) NOT NULL DEFAULT '',
+                    customer_id BIGINT UNSIGNED NULL,
+                    category VARCHAR(32) NOT NULL,
+                    title VARCHAR(120) NOT NULL,
+                    message VARCHAR(500) NOT NULL,
+                    reference_type VARCHAR(40) NOT NULL DEFAULT '',
+                    reference_id VARCHAR(64) NOT NULL DEFAULT '',
+                    dedup_key VARCHAR(80) NULL UNIQUE,
+                    is_read BOOLEAN NOT NULL DEFAULT FALSE,
+                    read_at DATETIME NULL,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    KEY ix_agh_notif_scope_read_created (recipient_scope, is_read, created_at),
+                    KEY ix_agh_notif_customer_created (customer_id, is_read, created_at),
+                    KEY ix_agh_notif_role_created (target_role, is_read, created_at),
+                    CONSTRAINT fk_agh_notifications_customer FOREIGN KEY (customer_id)
+                        REFERENCES agh_customers (id) ON DELETE CASCADE
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+            );
+            await helpers.ensureColumn(
+                executor,
+                'agh_restaurant_orders',
+                'booking_id',
+                'BIGINT UNSIGNED NULL'
+            );
+            await helpers.ensureIndex(
+                executor,
+                'agh_restaurant_orders',
+                'ix_agh_orders_booking',
+                'KEY ix_agh_orders_booking (booking_id)'
+            );
+            await helpers.ensureForeignKey(
+                executor,
+                'agh_restaurant_orders',
+                'fk_agh_orders_booking',
+                'FOREIGN KEY (booking_id) REFERENCES agh_bookings (id) ON DELETE SET NULL'
+            );
+            await helpers.ensureColumn(
+                executor,
+                'agh_payments',
+                'income_category',
+                'VARCHAR(60) NULL'
+            );
+            await helpers.ensureColumn(
+                executor,
+                'agh_payments',
+                'income_title',
+                'VARCHAR(120) NULL'
+            );
+            await helpers.ensureIndex(
+                executor,
+                'agh_payments',
+                'ix_agh_payments_income_category',
+                'KEY ix_agh_payments_income_category (income_category)'
+            );
+        }
+    },
+    {
+        version: '20261206_008_phase8_operations',
+        description: 'Add booking check-in/out audit timestamps, room status history, and room inspection records for Phase 8.3',
+        async up(executor, helpers) {
+            for (const [columnName, definition] of [
+                ['checked_in_at', 'DATETIME NULL'],
+                ['checked_in_by', 'VARCHAR(100) NULL'],
+                ['checked_out_at', 'DATETIME NULL'],
+                ['checked_out_by', 'VARCHAR(100) NULL']
+            ]) {
+                await helpers.ensureColumn(executor, 'agh_bookings', columnName, definition);
+            }
+            await helpers.ensureIndex(
+                executor,
+                'agh_bookings',
+                'ix_agh_bookings_dates_status',
+                'KEY ix_agh_bookings_dates_status (status, check_in, check_out)'
+            );
+            await executor.query(
+                `CREATE TABLE IF NOT EXISTS agh_room_status_history (
+                    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                    room_id BIGINT UNSIGNED NOT NULL,
+                    booking_id BIGINT UNSIGNED NULL,
+                    source_module VARCHAR(40) NOT NULL,
+                    previous_operational_status VARCHAR(30) NOT NULL DEFAULT '',
+                    next_operational_status VARCHAR(30) NOT NULL,
+                    previous_housekeeping_status VARCHAR(20) NOT NULL DEFAULT '',
+                    next_housekeeping_status VARCHAR(20) NOT NULL,
+                    changed_by VARCHAR(100) NOT NULL DEFAULT '',
+                    notes VARCHAR(500) NOT NULL DEFAULT '',
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    KEY ix_agh_rsh_room_created (room_id, created_at),
+                    KEY ix_agh_rsh_source_created (source_module, created_at),
+                    CONSTRAINT fk_agh_rsh_room FOREIGN KEY (room_id)
+                        REFERENCES agh_rooms (id) ON DELETE CASCADE,
+                    CONSTRAINT fk_agh_rsh_booking FOREIGN KEY (booking_id)
+                        REFERENCES agh_bookings (id) ON DELETE SET NULL
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+            );
+            await executor.query(
+                `CREATE TABLE IF NOT EXISTS agh_room_inspections (
+                    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                    room_id BIGINT UNSIGNED NOT NULL,
+                    task_id BIGINT UNSIGNED NULL,
+                    result VARCHAR(20) NOT NULL,
+                    score TINYINT UNSIGNED NULL,
+                    inspector_username VARCHAR(100) NOT NULL,
+                    notes VARCHAR(500) NOT NULL DEFAULT '',
+                    inspected_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    KEY ix_agh_insp_room_date (room_id, inspected_at),
+                    KEY ix_agh_insp_task (task_id),
+                    CONSTRAINT fk_agh_insp_room FOREIGN KEY (room_id)
+                        REFERENCES agh_rooms (id) ON DELETE CASCADE,
+                    CONSTRAINT fk_agh_insp_task FOREIGN KEY (task_id)
+                        REFERENCES agh_housekeeping_tasks (id) ON DELETE SET NULL
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+            );
+        }
+    },
+    {
+        version: '20261206_009_phase8_finance_integration',
+        description: 'Add idempotency guards on payments and expenses for Phase 8.4 duplicate-free financial ledger integration',
+        async up(executor, helpers) {
+            await helpers.ensureColumn(executor, 'agh_payments', 'idempotency_key', 'VARCHAR(64) NULL');
+            await helpers.ensureColumn(executor, 'agh_payments', 'request_hash', 'CHAR(64) NULL');
+            await helpers.ensureIndex(
+                executor,
+                'agh_payments',
+                'uq_agh_payments_idempotency',
+                'UNIQUE KEY uq_agh_payments_idempotency (idempotency_key)'
+            );
+            await helpers.ensureColumn(executor, 'agh_expenses', 'idempotency_key', 'VARCHAR(64) NULL');
+            await helpers.ensureColumn(executor, 'agh_expenses', 'request_hash', 'CHAR(64) NULL');
+            await helpers.ensureIndex(
+                executor,
+                'agh_expenses',
+                'uq_agh_expenses_idempotency',
+                'UNIQUE KEY uq_agh_expenses_idempotency (idempotency_key)'
+            );
+        }
+    },
+    {
+        version: '20261206_010_phase8_notifications_feedback',
+        description: 'Add notification read audit column, reference lookup index, and review moderation audit fields for Phase 8.5',
+        async up(executor, helpers) {
+            await helpers.ensureColumn(executor, 'agh_notifications', 'read_by', 'VARCHAR(100) NULL');
+            await helpers.ensureIndex(
+                executor,
+                'agh_notifications',
+                'ix_agh_notif_ref',
+                'KEY ix_agh_notif_ref (reference_type, reference_id)'
+            );
+            await helpers.ensureColumn(executor, 'agh_reviews', 'moderated_by', 'VARCHAR(100) NULL');
+            await helpers.ensureColumn(executor, 'agh_reviews', 'moderated_at', 'DATETIME NULL');
+        }
+    },
+    inventoryPhase53Migration
 ];
 
 function validSqlIdentifier(identifier) {
@@ -528,6 +875,27 @@ async function ensureIndex(executor, tableName, indexName, indexDefinitionSql) {
     return true;
 }
 
+async function foreignKeyExists(executor, tableName, foreignKeyName) {
+    if (!validSqlIdentifier(tableName) || !validSqlIdentifier(foreignKeyName)) {
+        throw new Error('Invalid SQL identifier for foreign-key inspection.');
+    }
+    const [rows] = await executor.execute(
+        `SELECT 1 FROM information_schema.REFERENTIAL_CONSTRAINTS
+         WHERE CONSTRAINT_SCHEMA = DATABASE() AND TABLE_NAME = ? AND CONSTRAINT_NAME = ?
+         LIMIT 1`,
+        [tableName, foreignKeyName]
+    );
+    return rows.length > 0;
+}
+
+async function ensureForeignKey(executor, tableName, foreignKeyName, foreignKeyDefinitionSql) {
+    if (await foreignKeyExists(executor, tableName, foreignKeyName)) return false;
+    await executor.query(
+        `ALTER TABLE ${tableName} ADD CONSTRAINT ${foreignKeyName} ${foreignKeyDefinitionSql}`
+    );
+    return true;
+}
+
 async function runMigrations(migrations = schemaMigrations) {
     await db.query(
         `CREATE TABLE IF NOT EXISTS agh_schema_migrations (
@@ -542,7 +910,14 @@ async function runMigrations(migrations = schemaMigrations) {
     const appliedSet = new Set(existingRows.map(row => row.version));
     const applied = [];
     const skipped = [];
-    const helpers = { columnExists, indexExists, ensureColumn, ensureIndex };
+    const helpers = {
+        columnExists,
+        indexExists,
+        ensureColumn,
+        ensureIndex,
+        foreignKeyExists,
+        ensureForeignKey
+    };
 
     for (const migration of migrations) {
         if (!migration || typeof migration.version !== 'string' || typeof migration.up !== 'function') {
@@ -584,6 +959,20 @@ function stringValue(value, min, max) {
         value.trim().length <= max;
 }
 
+function parseRestaurantSpecialInstructions(value) {
+    if (value === undefined || value === null) {
+        return { valid: true, value: null };
+    }
+    if (typeof value !== 'string' || value.length > MAX_RESTAURANT_SPECIAL_INSTRUCTIONS_LENGTH) {
+        return { valid: false, value: null };
+    }
+    const sanitized = value
+        .replace(/\r\n?/g, '\n')
+        .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+        .trim();
+    return { valid: true, value: sanitized || null };
+}
+
 function validDate(value) {
     if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
     const date = new Date(`${value}T00:00:00Z`);
@@ -612,13 +1001,36 @@ function normalizePhone(phone) {
 
 function validImageUrl(image) {
     if (image === '') return true;
-    if (/^\/public\/images\/[A-Za-z0-9._/-]+$/.test(image)) return true;
+    if (/^\/menu-images\/[a-f0-9]{32}\.(?:jpg|png|webp)$/.test(image)) return true;
+    if (/^\/public\/images\/(?!.*(?:^|\/)\.\.?\/)[A-Za-z0-9._/-]+$/.test(image)) return true;
     try {
         return new URL(image).protocol === 'https:';
     } catch (error) {
         return false;
     }
 }
+
+function menuPriceToCents(price) {
+    if (typeof price !== 'number' || !Number.isFinite(price) || price < 0.01 || price > 1000000) {
+        return null;
+    }
+    const cents = Math.round(price * 100);
+    return Math.abs(price - cents / 100) < 0.000001 ? cents : null;
+}
+
+function isValidMenuCategoryName(name) {
+    return stringValue(name, 2, 60);
+}
+
+const menuImageDirectory = path.join(__dirname, 'uploads', 'menu');
+const menuImageTypes = new Map([
+    ['image/jpeg', { extension: 'jpg', signature: buffer => buffer.length >= 3 &&
+        buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff }],
+    ['image/png', { extension: 'png', signature: buffer => buffer.length >= 8 &&
+        buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) }],
+    ['image/webp', { extension: 'webp', signature: buffer => buffer.length >= 12 &&
+        buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP' }]
+]);
 
 function createReference(prefix) {
     return `${prefix}-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
@@ -733,6 +1145,80 @@ async function recordAuditLog(executor, staffUser, action, targetType, targetId,
     );
 }
 
+async function createNotification(executor, {
+    recipientScope,
+    targetRole = '',
+    customerId = null,
+    category = 'system',
+    title,
+    message,
+    referenceType = '',
+    referenceId = '',
+    dedupKey = null
+}) {
+    if (!executor) return { created: false, duplicate: false };
+    const scope = recipientScope === 'customer' ? 'customer' : 'admin';
+    const normalizedCustomerId = scope === 'customer'
+        ? (Number.isSafeInteger(Number(customerId)) && Number(customerId) > 0 ? Number(customerId) : null)
+        : null;
+    if (scope === 'customer' && !normalizedCustomerId) {
+        return { created: false, duplicate: false };
+    }
+    const safeCategory = notificationCategories.includes(category) ? category : 'system';
+    const safeRole = scope === 'admin' ? String(targetRole || '').trim().slice(0, 64) : '';
+    const safeTitle = String(title || '').trim().slice(0, 120);
+    const safeMessage = String(message || '').trim().slice(0, 500);
+    if (!safeTitle || !safeMessage) return { created: false, duplicate: false };
+    const safeRefType = String(referenceType || '').trim().slice(0, 40);
+    const safeRefId = String(referenceId || '').trim().slice(0, 64);
+    const safeDedup = compactNotificationDedupKey(dedupKey);
+    const [result] = await executor.execute(
+        `INSERT IGNORE INTO agh_notifications
+            (recipient_scope, target_role, customer_id, category, title, message, reference_type, reference_id, dedup_key)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [scope, safeRole, normalizedCustomerId, safeCategory, safeTitle, safeMessage, safeRefType, safeRefId, safeDedup]
+    );
+    return {
+        created: Boolean(result && result.affectedRows > 0),
+        duplicate: Boolean(safeDedup && (!result || result.affectedRows === 0)),
+        id: result && result.insertId ? Number(result.insertId) : null
+    };
+}
+
+async function resolveBookingCustomerId(executor, bookingId, email = '') {
+    if (!executor || !bookingId) return null;
+    const [rows] = await executor.execute(
+        `SELECT COALESCE(
+                    (SELECT cb.customer_id FROM agh_customer_bookings cb WHERE cb.booking_id = ? LIMIT 1),
+                    (SELECT c.id FROM agh_customers c
+                     JOIN agh_bookings b ON LOWER(b.email) = LOWER(c.email)
+                     WHERE b.id = ? LIMIT 1)
+                ) AS customerId`,
+        [bookingId, bookingId]
+    );
+    const found = rows && rows[0] ? Number(rows[0].customerId) : 0;
+    if (Number.isSafeInteger(found) && found > 0) return found;
+    if (email && typeof email === 'string' && email.trim()) {
+        const [byEmail] = await executor.execute(
+            'SELECT id FROM agh_customers WHERE LOWER(email) = ? LIMIT 1',
+            [email.trim().toLowerCase()]
+        );
+        const id = byEmail && byEmail[0] ? Number(byEmail[0].id) : 0;
+        return Number.isSafeInteger(id) && id > 0 ? id : null;
+    }
+    return null;
+}
+
+async function resolveOrderCustomerId(executor, orderId) {
+    if (!executor || !orderId) return null;
+    const [rows] = await executor.execute(
+        'SELECT customer_id AS customerId FROM agh_customer_orders WHERE order_id = ? LIMIT 1',
+        [orderId]
+    );
+    const id = rows && rows[0] ? Number(rows[0].customerId) : 0;
+    return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
 function requireAdmin(req, res, next) {
     const session = getSession(req);
     if (!session) return fail(res, 401, 'Administrator sign-in is required.');
@@ -787,7 +1273,15 @@ function validCustomerData(body) {
 
 async function getAvailability(roomType, checkIn, checkOut, floor, executor = db) {
     const [inventory] = await executor.execute(
-        'SELECT floor, total_units AS totalUnits FROM agh_room_inventory WHERE room_type = ? AND (? = \'\' OR floor = ?)',
+        `SELECT r.floor,
+                LEAST(COUNT(r.id), COALESCE(MAX(i.total_units), COUNT(r.id))) AS totalUnits
+         FROM agh_rooms r
+         LEFT JOIN agh_room_inventory i
+           ON i.room_type = r.room_type AND i.floor = r.floor
+         WHERE r.room_type = ? AND r.is_active = TRUE
+           AND r.housekeeping_status IN ('clean', 'dirty', 'cleaning', 'inspecting')
+           AND (? = '' OR r.floor = ?)
+         GROUP BY r.floor`,
         [roomType, floor, floor]
     );
     if (!inventory.length) return { availableRooms: 0, floors: [] };
@@ -814,10 +1308,43 @@ app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
 app.get('/index.html', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
 app.get('/style.css', (req, res) => res.sendFile(path.join(__dirname, 'style.css')));
 app.get('/index.js', (req, res) => res.sendFile(path.join(__dirname, 'index.js')));
+app.get('/reviews', (req, res) => res.sendFile(path.join(__dirname, 'reviews.html')));
+app.get('/reviews.js', (req, res) => res.sendFile(path.join(__dirname, 'reviews.js')));
 app.get('/account', (req, res) => res.sendFile(path.join(__dirname, 'account.html')));
 app.get('/account.js', (req, res) => res.sendFile(path.join(__dirname, 'account.js')));
-app.get('/admin', (req, res) => res.sendFile(path.join(__dirname, 'admin.html')));
-app.get('/admin.js', (req, res) => res.sendFile(path.join(__dirname, 'admin.js')));
+app.get('/menu-images/:filename', (req, res, next) => {
+    if (!/^[a-f0-9]{32}\.(?:jpg|png|webp)$/.test(req.params.filename)) {
+        return res.sendStatus(404);
+    }
+    res.set('Cache-Control', 'public, max-age=31536000, immutable');
+    res.sendFile(path.join(menuImageDirectory, req.params.filename), error => {
+        if (!error) return;
+        if (error.status === 404 && !res.headersSent) return res.sendStatus(404);
+        next(error);
+    });
+});
+app.get('/admin/login', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (getSession(req)) return res.redirect(302, '/admin');
+    res.sendFile(path.join(__dirname, 'admin-login.html'));
+});
+app.get('/admin/login.js', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.sendFile(path.join(__dirname, 'admin-login.js'));
+});
+app.get('/admin', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!getSession(req)) return res.redirect(302, '/admin/login');
+    res.sendFile(path.join(__dirname, 'admin.html'));
+});
+app.get('/admin.html', requireAdmin, (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.sendFile(path.join(__dirname, 'admin.html'));
+});
+app.get('/admin.js', requireAdmin, (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.sendFile(path.join(__dirname, 'admin.js'));
+});
 
 app.get('/api/test-db', async (req, res, next) => {
     try {
@@ -836,7 +1363,8 @@ app.get('/api/booking-rooms', async (req, res, next) => {
         res.json(rows.map(row => ({
             ...row,
             nightlyRate: Number(row.nightlyRate),
-            capacity: Number(row.capacity)
+            capacity: Number(row.capacity),
+            ...(isDemoDataMode() ? { isDemoData: true } : {})
         })));
     } catch (error) {
         next(error);
@@ -862,7 +1390,8 @@ app.get('/api/booking-availability', async (req, res, next) => {
             available: availability.availableRooms >= requestedCount,
             availableRooms: availability.availableRooms,
             nightlyRate: Number(rooms[0].nightlyRate),
-            nights: stayLength(checkIn, checkOut)
+            nights: stayLength(checkIn, checkOut),
+            ...(isDemoDataMode() ? { isDemoData: true } : {})
         });
     } catch (error) {
         next(error);
@@ -877,6 +1406,50 @@ app.post('/api/bookings', async (req, res, next) => {
     const today = hotelToday();
     if (body.checkIn < today) return fail(res, 400, 'Check-in cannot be in the past.');
 
+    const rawIdempotencyKey = body.idempotencyKey;
+    let idempotencyKey = '';
+    let requestFingerprint = '';
+    if (rawIdempotencyKey !== undefined && rawIdempotencyKey !== null && rawIdempotencyKey !== '') {
+        if (typeof rawIdempotencyKey !== 'string' || !/^[A-Za-z0-9_-]{16,64}$/.test(rawIdempotencyKey.trim())) {
+            return fail(res, 400, 'Invalid booking submission key.');
+        }
+        idempotencyKey = rawIdempotencyKey.trim();
+        const now = Date.now();
+        if (recentBookingIdempotency.size > 500) {
+            for (const [k, entry] of recentBookingIdempotency.entries()) {
+                if (entry.expiresAt <= now) recentBookingIdempotency.delete(k);
+            }
+        }
+        requestFingerprint = crypto.createHash('sha256').update(JSON.stringify({
+            customerName: body.customerName.trim(),
+            phone: body.phone.trim(),
+            email: body.email.trim().toLowerCase(),
+            roomType: body.roomType,
+            floor: body.floor,
+            guests: body.guests,
+            roomCount: body.roomCount,
+            checkIn: body.checkIn,
+            checkOut: body.checkOut,
+            paymentMethod: body.paymentMethod,
+            specialRequests: body.specialRequests.trim()
+        })).digest('hex');
+        const existingEntry = recentBookingIdempotency.get(idempotencyKey);
+        if (existingEntry && existingEntry.expiresAt > now) {
+            if (existingEntry.inFlight) {
+                return fail(res, 409, 'This booking request is already being processed.');
+            }
+            if (existingEntry.fingerprint !== requestFingerprint) {
+                return fail(res, 409, 'This booking submission key was already used for different details.');
+            }
+            return res.status(200).json({ ...existingEntry.response, duplicate: true });
+        }
+        recentBookingIdempotency.set(idempotencyKey, {
+            inFlight: true,
+            fingerprint: requestFingerprint,
+            expiresAt: now + 15 * 60 * 1000
+        });
+    }
+
     let connection;
     try {
         connection = await db.getConnection();
@@ -887,11 +1460,13 @@ app.post('/api/bookings', async (req, res, next) => {
         );
         if (!roomRows.length) {
             await connection.rollback();
+            if (idempotencyKey) recentBookingIdempotency.delete(idempotencyKey);
             return fail(res, 404, 'This room is not currently available to book.');
         }
         const room = roomRows[0];
         if (body.guests > Number(room.capacity) * body.roomCount) {
             await connection.rollback();
+            if (idempotencyKey) recentBookingIdempotency.delete(idempotencyKey);
             return fail(res, 400, 'The selected room count does not have enough guest capacity.');
         }
         const availability = await getAvailability(
@@ -901,12 +1476,14 @@ app.post('/api/bookings', async (req, res, next) => {
             availability.floors.find(row => row.available >= body.roomCount)?.floor;
         if (availability.availableRooms < body.roomCount || !assignedFloor) {
             await connection.rollback();
+            if (idempotencyKey) recentBookingIdempotency.delete(idempotencyKey);
             return fail(res, 409, 'There is not enough availability for those dates.');
         }
         const nightlyRate = Number(room.nightlyRate);
         const totalPrice = nightlyRate * nights * body.roomCount;
         if (!Number.isSafeInteger(totalPrice)) {
             await connection.rollback();
+            if (idempotencyKey) recentBookingIdempotency.delete(idempotencyKey);
             return fail(res, 400, 'The booking total is outside the supported range.');
         }
         const bookingReference = createReference('AGH');
@@ -928,8 +1505,33 @@ app.post('/api/bookings', async (req, res, next) => {
                 [customerSession.customer.id, insert.insertId]
             );
         }
+        await createNotification(connection, {
+            recipientScope: 'admin',
+            targetRole: 'manager,reception',
+            category: 'booking',
+            title: 'New reservation received',
+            message: `${bookingReference} · ${body.customerName.trim()} · ${body.roomType} (${body.checkIn} to ${body.checkOut})`,
+            referenceType: 'booking',
+            referenceId: bookingReference,
+            dedupKey: `admin:booking:created:${bookingReference}`
+        });
+        const notifCustomerId = customerSession && customerSession.customer
+            ? customerSession.customer.id
+            : await resolveBookingCustomerId(connection, insert && insert.insertId ? insert.insertId : null, body.email);
+        if (notifCustomerId) {
+            await createNotification(connection, {
+                recipientScope: 'customer',
+                customerId: notifCustomerId,
+                category: 'booking',
+                title: 'Reservation received',
+                message: `Your reservation ${bookingReference} (${body.roomType}, ${body.checkIn} to ${body.checkOut}) is awaiting confirmation.`,
+                referenceType: 'booking',
+                referenceId: bookingReference,
+                dedupKey: `cust:booking:created:${bookingReference}`
+            });
+        }
         await connection.commit();
-        res.status(201).json({
+        const responseBody = {
             bookingReference,
             status: 'pending',
             paymentStatus: 'pending',
@@ -937,9 +1539,20 @@ app.post('/api/bookings', async (req, res, next) => {
             floor: assignedFloor,
             roomCount: body.roomCount,
             nights,
-            totalPrice
-        });
+            totalPrice,
+            ...(isDemoDataMode() ? { isDemoData: true } : {})
+        };
+        if (idempotencyKey) {
+            recentBookingIdempotency.set(idempotencyKey, {
+                inFlight: false,
+                fingerprint: requestFingerprint,
+                response: responseBody,
+                expiresAt: Date.now() + 15 * 60 * 1000
+            });
+        }
+        res.status(201).json(responseBody);
     } catch (error) {
+        if (idempotencyKey) recentBookingIdempotency.delete(idempotencyKey);
         if (connection) await connection.rollback();
         next(error);
     } finally {
@@ -1014,11 +1627,22 @@ app.post('/api/bookings/cancellation-requests', async (req, res, next) => {
             await connection.rollback();
             return fail(res, 409, 'A cancellation request is already awaiting hotel review.');
         }
-        await connection.execute(
+        const [cancelInsert] = await connection.execute(
             `INSERT INTO agh_booking_cancellation_requests (booking_id, reason)
              VALUES (?, ?)`,
             [booking.id, reason.trim()]
         );
+        const normalizedRef = bookingReference.trim().toUpperCase();
+        await createNotification(connection, {
+            recipientScope: 'admin',
+            targetRole: 'manager,reception',
+            category: 'booking',
+            title: 'Booking cancellation request',
+            message: `Guest requested cancellation for ${normalizedRef}${reason.trim() ? `: ${reason.trim().slice(0, 120)}` : '.'}`,
+            referenceType: 'booking',
+            referenceId: normalizedRef,
+            dedupKey: `admin:booking:cancel_req:${booking.id}:${cancelInsert && cancelInsert.insertId ? cancelInsert.insertId : 0}`
+        });
         await connection.commit();
         res.status(201).json({ status: 'pending' });
     } catch (error) {
@@ -1032,22 +1656,49 @@ app.post('/api/bookings/cancellation-requests', async (req, res, next) => {
 async function getMenuItems(type, res, next) {
     try {
         const [items] = await db.execute(
-            `SELECT id, name, description, category, price, image
-             FROM agh_menu_items WHERE item_type = ? AND is_active = TRUE ORDER BY category, name`,
+            `SELECT item.id, item.name, item.description, item.category, item.price, item.image
+             FROM agh_menu_items AS item
+             INNER JOIN agh_menu_categories AS category
+                 ON category.name = item.category AND category.is_active = TRUE
+             WHERE item.item_type = ? AND item.is_active = TRUE
+               AND item.is_available = TRUE
+               ${isDemoDataMode() ? '' : 'AND item.is_demo = FALSE'}
+             ORDER BY item.category, item.name`,
             [type]
         );
+        res.set('X-Menu-Pricing-Mode', isDemoDataMode() ? 'demo' : 'standard');
         res.json(items.map(item => ({ ...item, id: Number(item.id), price: Number(item.price) })));
     } catch (error) {
         next(error);
     }
 }
 
+app.get('/api/menu/categories', async (req, res, next) => {
+    try {
+        const [categories] = await db.execute(
+            `SELECT name FROM agh_menu_categories
+             WHERE is_active = TRUE ORDER BY name`
+        );
+        res.set('X-Menu-Pricing-Mode', isDemoDataMode() ? 'demo' : 'standard');
+        res.json(categories.map(category => category.name));
+    } catch (error) {
+        next(error);
+    }
+});
+
 app.get('/api/food', (req, res, next) => getMenuItems('food', res, next));
 app.get('/api/drinks', (req, res, next) => getMenuItems('drink', res, next));
 
 app.post('/api/orders', async (req, res, next) => {
     const body = req.body;
-    if (!body || !stringValue(body.customerName, 2, 80) ||
+    if (!body) {
+        return fail(res, 400, 'Check the restaurant order details and try again.');
+    }
+    const specialInstructions = parseRestaurantSpecialInstructions(body.specialInstructions);
+    if (!specialInstructions.valid) {
+        return fail(res, 400, 'Special instructions must be 500 characters or fewer.');
+    }
+    if (!stringValue(body.customerName, 2, 80) ||
         !/^[0-9+\-\s()]{7,20}$/.test(body.phone || '') ||
         !['dine-in', 'takeaway', 'room-service'].includes(body.serviceType) ||
         !Array.isArray(body.items) || body.items.length < 1 || body.items.length > 40 ||
@@ -1076,35 +1727,43 @@ app.post('/api/orders', async (req, res, next) => {
         const placeholders = ids.map(() => '?').join(',');
         const [items] = await connection.execute(
             `SELECT id, name, price FROM agh_menu_items
-             WHERE is_active = TRUE AND id IN (${placeholders}) FOR UPDATE`,
+             WHERE is_active = TRUE AND is_available = TRUE
+               ${isDemoDataMode() ? '' : 'AND is_demo = FALSE'}
+               AND id IN (${placeholders}) FOR UPDATE`,
             ids
         );
         if (items.length !== ids.length) {
             await connection.rollback();
             return fail(res, 409, 'One or more selected menu items are no longer available.');
         }
-        const totalPrice = items.reduce((total, item) =>
-            total + Number(item.price) * quantities.get(Number(item.id)), 0);
-        if (!Number.isSafeInteger(totalPrice)) {
+        const totalPriceCents = items.reduce((total, item) => {
+            const unitPriceCents = menuPriceToCents(Number(item.price));
+            return unitPriceCents === null
+                ? Number.MAX_SAFE_INTEGER
+                : total + unitPriceCents * quantities.get(Number(item.id));
+        }, 0);
+        if (!Number.isSafeInteger(totalPriceCents)) {
             await connection.rollback();
             return fail(res, 400, 'The order total is outside the supported range.');
         }
+        const totalPrice = totalPriceCents / 100;
         const orderNumber = createReference('FOOD');
         const customerSession = getCustomerSession(req);
         const [insert] = await connection.execute(
             `INSERT INTO agh_restaurant_orders
-                (order_number, customer_name, phone, service_type, room_number, table_number, total_price)
-             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+                (order_number, customer_name, phone, service_type, room_number, table_number, total_price, special_instructions)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
             [orderNumber, body.customerName.trim(), body.phone.trim(), body.serviceType,
                 body.serviceType === 'room-service' ? body.roomNumber.trim() : '',
-                body.serviceType === 'dine-in' ? body.tableNumber : null, totalPrice]
+                body.serviceType === 'dine-in' ? body.tableNumber : null, totalPrice,
+                specialInstructions.value]
         );
         for (const item of items) {
             await connection.execute(
                 `INSERT INTO agh_restaurant_order_items
                     (order_id, menu_item_id, item_name, unit_price, quantity)
                  VALUES (?, ?, ?, ?, ?)`,
-                [insert.insertId, item.id, item.name, item.price, quantities.get(Number(item.id))]
+                    [insert.insertId, item.id, item.name, Number(item.price), quantities.get(Number(item.id))]
             );
         }
         if (customerSession && insert && insert.insertId) {
@@ -1112,6 +1771,28 @@ app.post('/api/orders', async (req, res, next) => {
                 'INSERT IGNORE INTO agh_customer_orders (customer_id, order_id) VALUES (?, ?)',
                 [customerSession.customer.id, insert.insertId]
             );
+        }
+        await createNotification(connection, {
+            recipientScope: 'admin',
+            targetRole: 'manager,kitchen',
+            category: 'order',
+            title: 'New restaurant order',
+            message: `${orderNumber} · ${body.serviceType} · ${totalPrice.toFixed(2)} ETB`,
+            referenceType: 'order',
+            referenceId: orderNumber,
+            dedupKey: `admin:order:created:${orderNumber}`
+        });
+        if (customerSession && customerSession.customer) {
+            await createNotification(connection, {
+                recipientScope: 'customer',
+                customerId: customerSession.customer.id,
+                category: 'order',
+                title: 'Restaurant order placed',
+                message: `Your order ${orderNumber} (${totalPrice.toFixed(2)} ETB) has been sent to our kitchen.`,
+                referenceType: 'order',
+                referenceId: orderNumber,
+                dedupKey: `cust:order:created:${orderNumber}`
+            });
         }
         await connection.commit();
         res.status(201).json({ orderNumber, status: 'pending', totalPrice });
@@ -1153,7 +1834,12 @@ app.post('/api/orders/status', async (req, res, next) => {
 app.get('/api/reviews', async (req, res, next) => {
     try {
         const [reviews] = await db.execute(
-            `SELECT guest_name AS guestName, rating, review_text AS reviewText,
+            `SELECT rating, review_text AS reviewText,
+                    cleanliness_rating AS cleanlinessRating,
+                    service_rating AS serviceRating,
+                    food_rating AS foodRating,
+                    admin_response AS adminResponse,
+                    booking_id IS NOT NULL AS verifiedStay,
                     DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS createdAt
              FROM agh_reviews WHERE status = 'published' ORDER BY created_at DESC LIMIT 100`
         );
@@ -1164,27 +1850,159 @@ app.get('/api/reviews', async (req, res, next) => {
         res.json({
             reviewCount: Number(summary[0].reviewCount),
             averageRating: Number(summary[0].averageRating),
-            reviews: reviews.map(review => ({ ...review, rating: Number(review.rating) }))
+            reviews: reviews.map(review => ({
+                ...review,
+                guestName: review.verifiedStay ? 'Verified guest' : 'Hotel guest',
+                rating: Number(review.rating),
+                cleanlinessRating: review.cleanlinessRating === null ? null : Number(review.cleanlinessRating),
+                serviceRating: review.serviceRating === null ? null : Number(review.serviceRating),
+                foodRating: review.foodRating === null ? null : Number(review.foodRating),
+                verifiedStay: Boolean(review.verifiedStay)
+            }))
         });
     } catch (error) {
         next(error);
     }
 });
 
-app.post('/api/reviews', async (req, res, next) => {
-    const { guestName, rating, reviewText } = req.body || {};
-    if (!stringValue(guestName, 2, 80) || !Number.isSafeInteger(rating) ||
-        rating < 1 || rating > 5 || !stringValue(reviewText, 10, 1000)) {
-        return fail(res, 400, 'Enter your name, a rating from 1 to 5, and a review of 10 to 1000 characters.');
-    }
+app.get('/api/customer/reviews/eligible-bookings', requireCustomer, async (req, res, next) => {
     try {
-        await db.execute(
-            'INSERT INTO agh_reviews (guest_name, rating, review_text) VALUES (?, ?, ?)',
-            [guestName.trim(), rating, reviewText.trim()]
+        const [rows] = await db.execute(
+            `SELECT b.id, b.booking_reference AS bookingReference, b.room_type AS roomType,
+                    b.check_out AS checkOut
+             FROM agh_bookings b
+             WHERE b.status = 'checked_out' AND b.check_out <= CURRENT_DATE()
+               AND (
+                    EXISTS (
+                        SELECT 1 FROM agh_customer_bookings cb
+                        WHERE cb.booking_id = b.id AND cb.customer_id = ?
+                    )
+                    OR (LOWER(b.email) = ? AND NOT EXISTS (
+                        SELECT 1 FROM agh_customer_bookings linked WHERE linked.booking_id = b.id
+                    ))
+               )
+               AND NOT EXISTS (
+                    SELECT 1 FROM agh_reviews r WHERE r.booking_id = b.id
+               )
+             ORDER BY b.check_out DESC, b.id DESC LIMIT 100`,
+            [req.customerUser.id, req.customerUser.email.trim().toLowerCase()]
         );
-        res.status(201).json({ status: 'pending' });
+        res.json(rows.map(row => ({ ...row, id: Number(row.id) })));
     } catch (error) {
         next(error);
+    }
+});
+
+app.get('/api/customer/reviews', requireCustomer, async (req, res, next) => {
+    try {
+        const [rows] = await db.execute(
+            `SELECT id, booking_id AS bookingId, rating,
+                    cleanliness_rating AS cleanlinessRating,
+                    service_rating AS serviceRating, food_rating AS foodRating,
+                    review_text AS reviewText, status,
+                    admin_response AS adminResponse,
+                    DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS createdAt,
+                    DATE_FORMAT(responded_at, '%Y-%m-%d %H:%i:%s') AS respondedAt
+             FROM agh_reviews WHERE customer_id = ?
+             ORDER BY created_at DESC LIMIT 100`,
+            [req.customerUser.id]
+        );
+        res.json(rows.map(row => ({
+            ...row,
+            id: Number(row.id),
+            bookingId: row.bookingId === null ? null : Number(row.bookingId),
+            rating: Number(row.rating),
+            cleanlinessRating: row.cleanlinessRating === null ? null : Number(row.cleanlinessRating),
+            serviceRating: row.serviceRating === null ? null : Number(row.serviceRating),
+            foodRating: row.foodRating === null ? null : Number(row.foodRating)
+        })));
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.post('/api/customer/reviews', requireCustomer, async (req, res, next) => {
+    const {
+        bookingId,
+        rating,
+        cleanlinessRating,
+        serviceRating,
+        foodRating,
+        reviewText
+    } = req.body || {};
+    const ratings = [rating, cleanlinessRating, serviceRating, foodRating];
+    if (!Number.isSafeInteger(bookingId) || bookingId < 1 ||
+        ratings.some(value => !Number.isSafeInteger(value) || value < 1 || value > 5) ||
+        !stringValue(reviewText, 10, 1000)) {
+        return fail(res, 400, 'Choose a completed stay, rate each category from 1 to 5, and enter 10 to 1000 characters of feedback.');
+    }
+
+    let connection;
+    try {
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+        const [bookings] = await connection.execute(
+            `SELECT b.id,
+                    EXISTS (SELECT 1 FROM agh_reviews r WHERE r.booking_id = b.id) AS alreadyReviewed
+             FROM agh_bookings b
+             WHERE b.id = ? AND b.status = 'checked_out' AND b.check_out <= CURRENT_DATE()
+               AND (
+                    EXISTS (
+                        SELECT 1 FROM agh_customer_bookings cb
+                        WHERE cb.booking_id = b.id AND cb.customer_id = ?
+                    )
+                    OR (LOWER(b.email) = ? AND NOT EXISTS (
+                        SELECT 1 FROM agh_customer_bookings linked WHERE linked.booking_id = b.id
+                    ))
+               )
+             FOR UPDATE`,
+            [bookingId, req.customerUser.id, req.customerUser.email.trim().toLowerCase()]
+        );
+        if (!bookings[0]) {
+            await connection.rollback();
+            return fail(res, 403, 'A completed stay linked to your customer account is required to submit a review.');
+        }
+        if (Boolean(bookings[0].alreadyReviewed)) {
+            await connection.rollback();
+            return fail(res, 409, 'A review has already been submitted for this stay.');
+        }
+        const [reviewInsert] = await connection.execute(
+            `INSERT INTO agh_reviews
+                (guest_name, rating, review_text, customer_id, booking_id,
+                 cleanliness_rating, service_rating, food_rating)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+                req.customerUser.fullName.trim(),
+                rating,
+                reviewText.trim(),
+                req.customerUser.id,
+                bookingId,
+                cleanlinessRating,
+                serviceRating,
+                foodRating
+            ]
+        );
+        const reviewRefId = reviewInsert && reviewInsert.insertId ? Number(reviewInsert.insertId) : bookingId;
+        await createNotification(connection, {
+            recipientScope: 'admin',
+            targetRole: 'manager,reception',
+            category: 'review',
+            title: 'New guest review awaiting moderation',
+            message: `${req.customerUser.fullName.trim()} submitted a ${rating}/5 review for stay #${bookingId}.`,
+            referenceType: 'review',
+            referenceId: String(reviewRefId),
+            dedupKey: `admin:review:submitted:${reviewRefId}`
+        });
+        await connection.commit();
+        res.status(201).json({ status: 'pending' });
+    } catch (error) {
+        if (connection) await connection.rollback();
+        if (isDuplicateEntryError(error)) {
+            return fail(res, 409, 'A review has already been submitted for this stay.');
+        }
+        next(error);
+    } finally {
+        if (connection) connection.release();
     }
 });
 
@@ -1434,10 +2252,21 @@ app.post('/api/customer/bookings/:reference/cancel', requireCustomer, async (req
             await connection.rollback();
             return fail(res, 409, 'A cancellation request is already awaiting hotel review.');
         }
-        await connection.execute(
+        const [cancelInsert] = await connection.execute(
             'INSERT INTO agh_booking_cancellation_requests (booking_id, reason) VALUES (?, ?)',
             [booking.id, reason.trim()]
         );
+        const normalizedRef = req.params.reference.trim().toUpperCase();
+        await createNotification(connection, {
+            recipientScope: 'admin',
+            targetRole: 'manager,reception',
+            category: 'booking',
+            title: 'Customer cancellation request',
+            message: `Customer ${req.customerUser.fullName} requested cancellation for ${normalizedRef}.`,
+            referenceType: 'booking',
+            referenceId: normalizedRef,
+            dedupKey: `admin:booking:cancel_req:${booking.id}:${cancelInsert && cancelInsert.insertId ? cancelInsert.insertId : 0}`
+        });
         await connection.commit();
         res.status(201).json({ status: 'pending' });
     } catch (error) {
@@ -1453,7 +2282,8 @@ app.get('/api/customer/orders', requireCustomer, async (req, res, next) => {
         const [orders] = await db.execute(
             `SELECT o.id, o.order_number AS orderNumber, o.service_type AS serviceType,
                     o.room_number AS roomNumber, o.table_number AS tableNumber,
-                    o.total_price AS totalPrice, o.status,
+                    o.total_price AS totalPrice, o.special_instructions AS specialInstructions,
+                    o.status,
                     DATE_FORMAT(o.created_at, '%Y-%m-%d %H:%i:%s') AS createdAt
              FROM agh_restaurant_orders o
              JOIN agh_customer_orders co ON co.order_id = o.id
@@ -1488,10 +2318,127 @@ app.get('/api/customer/orders', requireCustomer, async (req, res, next) => {
             roomNumber: order.roomNumber,
             tableNumber: order.tableNumber,
             totalPrice: Number(order.totalPrice),
+            specialInstructions: order.specialInstructions,
             status: order.status,
             createdAt: order.createdAt,
             items: itemsByOrder.get(Number(order.id)) || []
         })));
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.get('/api/customer/notifications', requireCustomer, async (req, res, next) => {
+    const status = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+    const category = typeof req.query.category === 'string' ? req.query.category.trim() : '';
+    const limitRaw = req.query.limit !== undefined ? Number(req.query.limit) : 50;
+    if ((status && !['unread', 'read'].includes(status)) ||
+        (category && !notificationCategories.includes(category)) ||
+        !Number.isSafeInteger(limitRaw) || limitRaw < 1 || limitRaw > 100) {
+        return fail(res, 400, 'Provide valid customer notification filters.');
+    }
+    try {
+        const filters = ["recipient_scope = 'customer'", 'customer_id = ?'];
+        const params = [req.customerUser.id];
+        if (status === 'unread') filters.push('is_read = FALSE');
+        if (status === 'read') filters.push('is_read = TRUE');
+        if (category) {
+            filters.push('category = ?');
+            params.push(category);
+        }
+        const [rows] = await db.execute(
+            `SELECT id, category, title, message,
+                    reference_type AS referenceType, reference_id AS referenceId,
+                    is_read AS isRead,
+                    DATE_FORMAT(read_at, '%Y-%m-%d %H:%i:%s') AS readAt,
+                    DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS createdAt
+             FROM agh_notifications
+             WHERE ${filters.join(' AND ')}
+             ORDER BY is_read ASC, id DESC
+             LIMIT ${limitRaw}`,
+            params
+        );
+        const [[counts]] = await db.execute(
+            `SELECT COALESCE(SUM(is_read = FALSE), 0) AS unreadCount
+             FROM agh_notifications
+             WHERE recipient_scope = 'customer' AND customer_id = ?`,
+            [req.customerUser.id]
+        );
+        res.json({
+            unreadCount: Number(counts ? counts.unreadCount : 0),
+            notifications: rows.map(row => ({
+                ...row,
+                id: Number(row.id),
+                isRead: Boolean(row.isRead)
+            }))
+        });
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.patch('/api/customer/notifications/:id/read', requireCustomer, async (req, res, next) => {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id < 1) {
+        return fail(res, 400, 'Provide a valid notification ID.');
+    }
+    try {
+        const [rows] = await db.execute(
+            `SELECT id, recipient_scope AS recipientScope, customer_id AS customerId
+             FROM agh_notifications WHERE id = ? LIMIT 1`,
+            [id]
+        );
+        const existing = rows[0];
+        if (!existing) return fail(res, 404, 'Notification not found.');
+        if (existing.recipientScope !== 'customer' || Number(existing.customerId) !== Number(req.customerUser.id)) {
+            return fail(res, 403, 'You cannot access another customer notification.');
+        }
+        await db.execute(
+            `UPDATE agh_notifications
+             SET is_read = TRUE, read_at = COALESCE(read_at, UTC_TIMESTAMP())
+             WHERE id = ? AND customer_id = ?`,
+            [id, req.customerUser.id]
+        );
+        const [[counts]] = await db.execute(
+            `SELECT COALESCE(SUM(is_read = FALSE), 0) AS unreadCount
+             FROM agh_notifications
+             WHERE recipient_scope = 'customer' AND customer_id = ?`,
+            [req.customerUser.id]
+        );
+        res.json({ saved: true, unreadCount: Number(counts ? counts.unreadCount : 0) });
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.post('/api/customer/notifications/read-all', requireCustomer, async (req, res, next) => {
+    const category = req.body && typeof req.body.category === 'string' ? req.body.category.trim() : '';
+    if (category && !notificationCategories.includes(category)) {
+        return fail(res, 400, 'Choose a valid notification category.');
+    }
+    try {
+        const filters = ["recipient_scope = 'customer'", 'customer_id = ?', 'is_read = FALSE'];
+        const params = [req.customerUser.id];
+        if (category) {
+            filters.push('category = ?');
+            params.push(category);
+        }
+        const [result] = await db.execute(
+            `UPDATE agh_notifications
+             SET is_read = TRUE, read_at = COALESCE(read_at, UTC_TIMESTAMP())
+             WHERE ${filters.join(' AND ')}`,
+            params
+        );
+        const [[counts]] = await db.execute(
+            `SELECT COALESCE(SUM(is_read = FALSE), 0) AS unreadCount
+             FROM agh_notifications
+             WHERE recipient_scope = 'customer' AND customer_id = ?`,
+            [req.customerUser.id]
+        );
+        res.json({
+            updatedCount: Number(result.affectedRows || 0),
+            unreadCount: Number(counts ? counts.unreadCount : 0)
+        });
     } catch (error) {
         next(error);
     }
@@ -1543,12 +2490,109 @@ async function buildBookingInvoice(bookingRow, executor = db) {
         paymentStatus: bookingRow.paymentStatus,
         status: bookingRow.status,
         createdAt: bookingRow.createdAt,
+        checkedInAt: bookingRow.checkedInAt || null,
+        checkedInBy: bookingRow.checkedInBy || null,
+        checkedOutAt: bookingRow.checkedOutAt || null,
+        checkedOutBy: bookingRow.checkedOutBy || null,
         assignedRooms: assignments.map(row => row.roomNumber),
         payments: normalizedPayments,
         totalPaid,
         totalRefunded,
         netPaid,
         balanceDue
+    };
+}
+
+function deriveRoomOperationalStatus(room, activeCheckedInRef, activeReservedRef) {
+    if (!Boolean(room.active) || room.housekeepingStatus === 'out_of_service') {
+        return 'out_of_service';
+    }
+    if (room.housekeepingStatus === 'maintenance') {
+        return 'maintenance';
+    }
+    if (activeCheckedInRef) {
+        return 'occupied';
+    }
+    if (room.housekeepingStatus === 'dirty' || room.housekeepingStatus === 'cleaning' || room.housekeepingStatus === 'inspecting') {
+        return 'cleaning';
+    }
+    if (activeReservedRef) {
+        return 'reserved';
+    }
+    return 'available';
+}
+
+async function recordRoomStatusHistory(executor, {
+    roomId,
+    bookingId = null,
+    sourceModule,
+    previousOperationalStatus = '',
+    nextOperationalStatus,
+    previousHousekeepingStatus = '',
+    nextHousekeepingStatus,
+    changedBy = '',
+    notes = ''
+}) {
+    await executor.execute(
+        `INSERT INTO agh_room_status_history
+            (room_id, booking_id, source_module, previous_operational_status, next_operational_status,
+             previous_housekeeping_status, next_housekeeping_status, changed_by, notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+            roomId,
+            bookingId,
+            String(sourceModule || 'system').slice(0, 40),
+            String(previousOperationalStatus || '').slice(0, 30),
+            String(nextOperationalStatus).slice(0, 30),
+            String(previousHousekeepingStatus || '').slice(0, 20),
+            String(nextHousekeepingStatus).slice(0, 20),
+            String(changedBy || '').slice(0, 100),
+            String(notes || '').slice(0, 500)
+        ]
+    );
+}
+
+async function calculateBookingSettlement(bookingRow, executor = db) {
+    const invoice = await buildBookingInvoice(bookingRow, executor);
+    const [linkedOrders] = await executor.execute(
+        `SELECT o.id, o.order_number AS orderNumber, o.service_type AS serviceType,
+                o.room_number AS roomNumber, o.total_price AS totalPrice, o.status,
+                COALESCE(SUM(CASE WHEN p.payment_type = 'payment' THEN p.amount WHEN p.payment_type = 'refund' THEN -p.amount ELSE 0 END), 0) AS netPaid
+         FROM agh_restaurant_orders o
+         LEFT JOIN agh_payments p ON p.order_id = o.id
+         WHERE o.booking_id = ? AND o.status <> 'cancelled'
+         GROUP BY o.id, o.order_number, o.service_type, o.room_number, o.total_price, o.status
+         ORDER BY o.id DESC`,
+        [bookingRow.id]
+    );
+    const normalizedOrders = linkedOrders.map(row => {
+        const total = Number(row.totalPrice || 0);
+        const paid = Math.max(0, Number(row.netPaid || 0));
+        return {
+            id: Number(row.id),
+            orderNumber: row.orderNumber,
+            serviceType: row.serviceType,
+            roomNumber: row.roomNumber || '',
+            status: row.status,
+            totalPrice: total,
+            netPaid: paid,
+            balanceDue: Math.max(0, total - paid)
+        };
+    });
+    const linkedOrderTotal = normalizedOrders.reduce((sum, entry) => sum + entry.totalPrice, 0);
+    const linkedOrderPaid = normalizedOrders.reduce((sum, entry) => sum + entry.netPaid, 0);
+    const linkedOrderBalanceDue = Math.max(0, linkedOrderTotal - linkedOrderPaid);
+    return {
+        invoice,
+        bookingTotal: invoice.totalPrice,
+        bookingNetPaid: invoice.netPaid,
+        bookingBalanceDue: invoice.balanceDue,
+        linkedOrders: normalizedOrders,
+        linkedOrderCount: normalizedOrders.length,
+        linkedOrderTotal,
+        linkedOrderPaid,
+        linkedOrderBalanceDue,
+        combinedBalanceDue: invoice.balanceDue + linkedOrderBalanceDue
     };
 }
 
@@ -1933,6 +2977,29 @@ async function verifyAndFinalizeChapaIntent(txRef, actorLabel) {
                     lockedBooking.bookingReference,
                     `${receiptNumber} · ${Number(lockedIntent.amount)} ETB · ${lockedIntent.txRef}`
                 );
+                await createNotification(connection, {
+                    recipientScope: 'admin',
+                    targetRole: 'manager,accountant,reception',
+                    category: 'payment',
+                    title: 'Online Chapa payment received',
+                    message: `${receiptNumber} · ${Number(lockedIntent.amount)} ETB for ${lockedBooking.bookingReference} (${lockedIntent.txRef}).`,
+                    referenceType: 'booking',
+                    referenceId: lockedBooking.bookingReference,
+                    dedupKey: `admin:chapa:${lockedIntent.txRef}:paid`
+                });
+                const chapaCustomerId = await resolveBookingCustomerId(connection, lockedBooking.id);
+                if (chapaCustomerId) {
+                    await createNotification(connection, {
+                        recipientScope: 'customer',
+                        customerId: chapaCustomerId,
+                        category: 'payment',
+                        title: 'Online payment confirmed',
+                        message: `Your Chapa payment of ${Number(lockedIntent.amount)} ETB for ${lockedBooking.bookingReference} (${receiptNumber}) is confirmed.`,
+                        referenceType: 'booking',
+                        referenceId: lockedBooking.bookingReference,
+                        dedupKey: `cust:chapa:${lockedIntent.txRef}:paid`
+                    });
+                }
             }
 
             await connection.execute(
@@ -1961,6 +3028,21 @@ async function verifyAndFinalizeChapaIntent(txRef, actorLabel) {
              WHERE id = ? AND status <> 'paid'`,
             [nextIntentStatus, chapaRef, rawGatewayStatus.slice(0, 40) || nextIntentStatus, lockedIntent.id]
         );
+        if (nextIntentStatus === 'failed') {
+            const failedCustomerId = await resolveBookingCustomerId(connection, lockedBooking.id);
+            if (failedCustomerId) {
+                await createNotification(connection, {
+                    recipientScope: 'customer',
+                    customerId: failedCustomerId,
+                    category: 'payment',
+                    title: 'Online payment not completed',
+                    message: `Chapa payment ${lockedIntent.txRef} for ${lockedBooking.bookingReference} reported status: failed.`,
+                    referenceType: 'booking',
+                    referenceId: lockedBooking.bookingReference,
+                    dedupKey: `cust:chapa:${lockedIntent.txRef}:failed`
+                });
+            }
+        }
         await connection.commit();
         return {
             found: true,
@@ -2161,12 +3243,20 @@ app.post('/api/customer/payments/chapa/init', requireCustomer, async (req, res, 
             expiresAt
         });
     } catch (error) {
-        await db.execute(
-            `UPDATE agh_payment_intents
-             SET status = 'failed', gateway_status = 'init_error'
-             WHERE tx_ref = ? AND status = 'pending'`,
-            [txRef]
-        ).catch(() => {});
+        console.error('Chapa payment initialization failed:', error.code || error.name || 'unknown error');
+        try {
+            await db.execute(
+                `UPDATE agh_payment_intents
+                 SET status = 'failed', gateway_status = 'init_error'
+                 WHERE tx_ref = ? AND status = 'pending'`,
+                [txRef]
+            );
+        } catch (updateError) {
+            console.error(
+                'Unable to mark Chapa payment intent as failed:',
+                updateError.code || updateError.name || 'unknown error'
+            );
+        }
         return fail(res, 502, 'Could not reach Chapa payment service. Please try again.');
     }
 });
@@ -2369,45 +3459,182 @@ app.get('/api/admin/session', (req, res) => {
 
 app.use('/api/admin', requireAdmin);
 
+registerInventoryRoutes(app, {
+    db,
+    requireRole,
+    recordAuditLog,
+    fail,
+    createNotification
+});
+
 app.get('/api/admin/overview', async (req, res, next) => {
     const today = hotelToday();
+    const monthStart = `${today.slice(0, 7)}-01`;
+    const role = req.staffUser.role;
+    const canViewFinance = role === 'manager' || role === 'accountant';
     try {
         const [[roomStats]] = await db.execute(
             `SELECT COUNT(*) AS totalRooms,
                     COALESCE(SUM(housekeeping_status = 'clean' AND is_active = TRUE), 0) AS cleanRooms,
                     COALESCE(SUM(housekeeping_status = 'dirty' AND is_active = TRUE), 0) AS dirtyRooms,
                     COALESCE(SUM(housekeeping_status = 'inspecting' AND is_active = TRUE), 0) AS inspectingRooms,
-                    COALESCE(SUM(housekeeping_status = 'maintenance' OR is_active = FALSE), 0) AS maintenanceRooms
+                    COALESCE(SUM(housekeeping_status = 'maintenance' OR is_active = FALSE), 0) AS maintenanceRooms,
+                    COALESCE(SUM(is_active = TRUE AND housekeeping_status <> 'maintenance'), 0) AS operationalRooms
              FROM agh_rooms`
         );
+        const [[occupancyStats]] = await db.execute(
+            `SELECT COUNT(DISTINCT a.room_id) AS occupiedRooms
+             FROM agh_booking_room_assignments a
+             JOIN agh_bookings b ON b.id = a.booking_id
+             JOIN agh_rooms r ON r.id = a.room_id
+             WHERE b.status = 'checked_in' AND r.is_active = TRUE`
+        );
         const [[bookingStats]] = await db.execute(
-            `SELECT COALESCE(SUM(status = 'pending'), 0) AS pendingBookings,
+            `SELECT COUNT(*) AS totalBookings,
+                    COALESCE(SUM(status = 'pending'), 0) AS pendingBookings,
+                    COALESCE(SUM(status = 'confirmed'), 0) AS confirmedBookings,
+                    COALESCE(SUM(status = 'cancelled'), 0) AS cancelledBookings,
                     COALESCE(SUM(status = 'confirmed' AND check_in = ?), 0) AS todaysCheckIns,
                     COALESCE(SUM(status = 'checked_in' AND check_out = ?), 0) AS todaysCheckOuts,
                     COALESCE(SUM(status = 'checked_in'), 0) AS checkedInBookings
              FROM agh_bookings`,
             [today, today]
         );
+        const [[customerStats]] = await db.execute(
+            `SELECT COUNT(*) AS totalCustomers,
+                    COALESCE(SUM(is_active = TRUE), 0) AS activeCustomers
+             FROM agh_customers`
+        );
         const [[orderStats]] = await db.execute(
-            `SELECT COALESCE(SUM(status IN ('pending', 'accepted', 'preparing', 'ready')), 0) AS activeOrders
+            `SELECT COUNT(*) AS totalOrders,
+                    COALESCE(SUM(status IN ('pending', 'accepted', 'preparing', 'ready')), 0) AS activeOrders
              FROM agh_restaurant_orders`
         );
         const [[reviewStats]] = await db.execute(
             `SELECT COALESCE(SUM(status = 'pending'), 0) AS pendingReviews
              FROM agh_reviews`
         );
+        const [[alertStats]] = await db.execute(
+            `SELECT COUNT(*) AS activeInventoryAlerts
+             FROM agh_inventory_alerts
+             WHERE is_active = TRUE`
+        );
+        const [[notifStats]] = await db.execute(
+            `SELECT COUNT(*) AS unreadNotifications
+             FROM agh_notifications
+             WHERE recipient_scope = 'admin' AND is_read = FALSE
+               AND (target_role = '' OR target_role = 'all' OR FIND_IN_SET(?, target_role) > 0)`,
+            [role]
+        );
+
+        let revenueSummary = null;
+        let expenseSummary = null;
+        let profitSummary = null;
+        if (canViewFinance) {
+            const [[payStats]] = await db.execute(
+                `SELECT COALESCE(SUM(CASE WHEN booking_id IS NOT NULL AND payment_type = 'payment' THEN amount ELSE 0 END), 0) AS roomCollectedTotal,
+                        COALESCE(SUM(CASE WHEN order_id IS NOT NULL AND payment_type = 'payment' THEN amount ELSE 0 END), 0) AS restaurantCollectedTotal,
+                        COALESCE(SUM(CASE WHEN booking_id IS NULL AND order_id IS NULL AND payment_type = 'payment' THEN amount ELSE 0 END), 0) AS otherIncomeTotal,
+                        COALESCE(SUM(CASE WHEN payment_type = 'refund' THEN amount ELSE 0 END), 0) AS refundsTotal,
+                        COALESCE(SUM(CASE WHEN paid_at >= ? AND booking_id IS NOT NULL AND payment_type = 'payment' THEN amount ELSE 0 END), 0) AS roomCollectedMonth,
+                        COALESCE(SUM(CASE WHEN paid_at >= ? AND order_id IS NOT NULL AND payment_type = 'payment' THEN amount ELSE 0 END), 0) AS restaurantCollectedMonth,
+                        COALESCE(SUM(CASE WHEN paid_at >= ? AND booking_id IS NULL AND order_id IS NULL AND payment_type = 'payment' THEN amount ELSE 0 END), 0) AS otherIncomeMonth,
+                        COALESCE(SUM(CASE WHEN paid_at >= ? AND payment_type = 'refund' THEN amount ELSE 0 END), 0) AS refundsMonth
+                 FROM agh_payments`,
+                [monthStart, monthStart, monthStart, monthStart]
+            );
+            const [[expStats]] = await db.execute(
+                `SELECT COALESCE(SUM(amount), 0) AS totalExpenses,
+                        COALESCE(SUM(CASE WHEN expense_date >= ? THEN amount ELSE 0 END), 0) AS monthExpenses
+                 FROM agh_expenses`,
+                [monthStart]
+            );
+            const [[supPayStats]] = await db.execute(
+                `SELECT COALESCE(SUM(amount), 0) AS supplierPaymentsTotal,
+                        COALESCE(SUM(CASE WHEN payment_date >= ? THEN amount ELSE 0 END), 0) AS supplierPaymentsMonth
+                 FROM agh_supplier_payments`,
+                [monthStart]
+            );
+            const totalNetRevenue = Number(payStats.roomCollectedTotal) +
+                Number(payStats.restaurantCollectedTotal) +
+                Number(payStats.otherIncomeTotal) -
+                Number(payStats.refundsTotal);
+            const monthNetRevenue = Number(payStats.roomCollectedMonth) +
+                Number(payStats.restaurantCollectedMonth) +
+                Number(payStats.otherIncomeMonth) -
+                Number(payStats.refundsMonth);
+            const totalExpenses = Number(expStats.totalExpenses);
+            const monthExpenses = Number(expStats.monthExpenses);
+            revenueSummary = {
+                monthNetRevenue,
+                totalNetRevenue,
+                roomCollectedTotal: Number(payStats.roomCollectedTotal),
+                restaurantCollectedTotal: Number(payStats.restaurantCollectedTotal),
+                otherIncomeTotal: Number(payStats.otherIncomeTotal),
+                refundsTotal: Number(payStats.refundsTotal)
+            };
+            expenseSummary = {
+                monthExpenses,
+                totalExpenses,
+                supplierPaymentsMonth: Number(supPayStats.supplierPaymentsMonth),
+                supplierPaymentsTotal: Number(supPayStats.supplierPaymentsTotal)
+            };
+            profitSummary = {
+                monthNetProfit: monthNetRevenue - monthExpenses,
+                totalNetProfit: totalNetRevenue - totalExpenses
+            };
+        }
+
+        const activityTargetClause = role === 'manager'
+            ? ''
+            : role === 'reception'
+                ? "WHERE target_type IN ('booking', 'room', 'review', 'housekeeping')"
+                : role === 'accountant'
+                    ? "WHERE target_type IN ('booking', 'expense', 'supplier_invoice', 'payment')"
+                    : role === 'maintenance'
+                        ? "WHERE target_type IN ('maintenance', 'equipment', 'room')"
+                        : role === 'housekeeping'
+                            ? "WHERE target_type IN ('room', 'housekeeping')"
+                            : "WHERE target_type IN ('inventory_item', 'inventory_category', 'inventory_alert', 'purchase_order', 'supplier', 'supplier_invoice')";
+        const [recentActivities] = await db.execute(
+            `SELECT id, actor_username AS actorUsername, actor_role AS actorRole,
+                    action, target_type AS targetType, target_id AS targetId,
+                    details, DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS createdAt
+             FROM agh_audit_logs
+             ${activityTargetClause}
+             ORDER BY id DESC LIMIT 12`
+        );
+
+        const operationalRooms = Number(roomStats.operationalRooms);
+        const occupiedRooms = Number(occupancyStats.occupiedRooms);
+        const availableRooms = Math.max(0, operationalRooms - occupiedRooms);
+
         res.json({
             totalRooms: Number(roomStats.totalRooms),
             cleanRooms: Number(roomStats.cleanRooms),
             dirtyRooms: Number(roomStats.dirtyRooms),
             inspectingRooms: Number(roomStats.inspectingRooms),
             maintenanceRooms: Number(roomStats.maintenanceRooms),
+            availableRooms,
+            occupiedRooms,
+            totalBookings: Number(bookingStats.totalBookings),
             pendingBookings: Number(bookingStats.pendingBookings),
+            confirmedBookings: Number(bookingStats.confirmedBookings),
+            cancelledBookings: Number(bookingStats.cancelledBookings),
             todaysCheckIns: Number(bookingStats.todaysCheckIns),
             todaysCheckOuts: Number(bookingStats.todaysCheckOuts),
             checkedInBookings: Number(bookingStats.checkedInBookings),
+            totalCustomers: Number(customerStats.totalCustomers),
+            activeCustomers: Number(customerStats.activeCustomers),
+            totalOrders: Number(orderStats.totalOrders),
             activeOrders: Number(orderStats.activeOrders),
-            pendingReviews: Number(reviewStats.pendingReviews)
+            pendingReviews: Number(reviewStats.pendingReviews),
+            activeInventoryAlerts: Number(alertStats.activeInventoryAlerts),
+            unreadNotifications: Number(notifStats.unreadNotifications),
+            revenueSummary,
+            expenseSummary,
+            profitSummary,
+            recentActivities: recentActivities.map(row => ({ ...row, id: Number(row.id) }))
         });
     } catch (error) {
         next(error);
@@ -2525,7 +3752,7 @@ function checkInventoryAgainstReservations(reservations, floorUnitsList) {
 async function syncRoomInventoryForType(connection, roomType) {
     const [counts] = await connection.execute(
         `SELECT floor,
-                SUM(CASE WHEN is_active = TRUE AND housekeeping_status <> 'maintenance' THEN 1 ELSE 0 END) AS units
+                SUM(CASE WHEN is_active = TRUE AND housekeeping_status NOT IN ('maintenance', 'out_of_service') THEN 1 ELSE 0 END) AS units
          FROM agh_rooms
          WHERE room_type = ?
          GROUP BY floor`,
@@ -2961,8 +4188,8 @@ app.patch('/api/admin/housekeeping/:id', requireRole('manager', 'housekeeping', 
         (assignedTo !== undefined && (typeof assignedTo !== 'string' || assignedTo.length > 80))) {
         return fail(res, 400, 'Provide a valid housekeeping status and optional notes.');
     }
-    if (req.staffUser.role === 'reception' && housekeepingStatus === 'maintenance') {
-        return fail(res, 403, 'Only managers or housekeeping staff can place a room into maintenance.');
+    if (req.staffUser.role === 'reception' && ['maintenance', 'out_of_service'].includes(housekeepingStatus)) {
+        return fail(res, 403, 'Only managers or housekeeping staff can place a room into maintenance or out of service.');
     }
 
     let connection;
@@ -2971,7 +4198,7 @@ app.patch('/api/admin/housekeeping/:id', requireRole('manager', 'housekeeping', 
         await connection.beginTransaction();
         const [rooms] = await connection.execute(
             `SELECT id, room_number AS roomNumber, room_type AS roomType,
-                    housekeeping_status AS housekeepingStatus, notes, assigned_to AS assignedTo
+                    housekeeping_status AS housekeepingStatus, is_active AS active, notes, assigned_to AS assignedTo
              FROM agh_rooms WHERE id = ? FOR UPDATE`,
             [id]
         );
@@ -2980,7 +4207,7 @@ app.patch('/api/admin/housekeeping/:id', requireRole('manager', 'housekeeping', 
             await connection.rollback();
             return fail(res, 404, 'Room not found.');
         }
-        if (housekeepingStatus === 'maintenance') {
+        if (['maintenance', 'out_of_service'].includes(housekeepingStatus)) {
             const [occupied] = await connection.execute(
                 `SELECT b.booking_reference AS bookingReference
                  FROM agh_booking_room_assignments a
@@ -3033,6 +4260,16 @@ app.patch('/api/admin/housekeeping/:id', requireRole('manager', 'housekeeping', 
             nextStatus: housekeepingStatus,
             changedBy: req.staffUser.username,
             notes: nextNotes
+        });
+        await recordRoomStatusHistory(connection, {
+            roomId: id,
+            sourceModule: 'housekeeping',
+            previousOperationalStatus: deriveRoomOperationalStatus({ ...room, active: room.active !== undefined ? room.active : true }, null, null),
+            nextOperationalStatus: deriveRoomOperationalStatus({ active: room.active !== undefined ? room.active : true, housekeepingStatus }, null, null),
+            previousHousekeepingStatus: room.housekeepingStatus || '',
+            nextHousekeepingStatus: housekeepingStatus,
+            changedBy: req.staffUser.username,
+            notes: nextNotes || `Housekeeping set ${housekeepingStatus}`
         });
         await connection.commit();
         res.json({ saved: true });
@@ -3350,9 +4587,11 @@ app.patch('/api/admin/housekeeping/tasks/:id', requireRole('manager', 'housekeep
         );
 
         let nextRoomStatus = null;
-        if (nextStatus === 'awaiting_inspection' && room.housekeepingStatus !== 'maintenance') {
+        if (nextStatus === 'in_progress' && room.housekeepingStatus === 'dirty') {
+            nextRoomStatus = 'cleaning';
+        } else if (nextStatus === 'awaiting_inspection' && !['maintenance', 'out_of_service'].includes(room.housekeepingStatus)) {
             nextRoomStatus = 'inspecting';
-        } else if (nextStatus === 'completed' && room.housekeepingStatus !== 'maintenance') {
+        } else if (nextStatus === 'completed' && !['maintenance', 'out_of_service'].includes(room.housekeepingStatus)) {
             nextRoomStatus = 'clean';
         }
 
@@ -3375,10 +4614,25 @@ app.patch('/api/admin/housekeeping/tasks/:id', requireRole('manager', 'housekeep
                     changedBy: req.staffUser.username,
                     notes: nextNotes || `${task.taskType} (${nextStatus})`
                 });
+                await recordRoomStatusHistory(connection, {
+                    roomId: room.id,
+                    sourceModule: 'housekeeping_task',
+                    previousOperationalStatus: deriveRoomOperationalStatus(room, null, null),
+                    nextOperationalStatus: deriveRoomOperationalStatus({ active: room.active, housekeepingStatus: nextRoomStatus }, null, null),
+                    previousHousekeepingStatus: room.housekeepingStatus,
+                    nextHousekeepingStatus: nextRoomStatus,
+                    changedBy: req.staffUser.username,
+                    notes: `Task #${id} (${nextStatus})`
+                });
             }
         }
 
         if (markCompleted) {
+            await connection.execute(
+                `INSERT INTO agh_room_inspections (room_id, task_id, result, score, inspector_username, notes)
+                 VALUES (?, ?, 'passed', 5, ?, ?)`,
+                [room.id, id, req.staffUser.username, (nextNotes || `Task #${id} (${task.taskType}) inspection approved`).slice(0, 500)]
+            );
             await recordAuditLog(
                 connection,
                 req.staffUser,
@@ -3507,6 +4761,16 @@ async function placeRoomInMaintenanceOffline(connection, roomId, ticketNumber, s
             changedBy: staffUser.username,
             notes: `Maintenance ticket ${ticketNumber}${noteText ? ` · ${noteText}` : ''}`
         });
+        await recordRoomStatusHistory(connection, {
+            roomId,
+            sourceModule: 'maintenance',
+            previousOperationalStatus: deriveRoomOperationalStatus({ active: true, housekeepingStatus: room.housekeepingStatus }, null, null),
+            nextOperationalStatus: 'maintenance',
+            previousHousekeepingStatus: room.housekeepingStatus,
+            nextHousekeepingStatus: 'maintenance',
+            changedBy: staffUser.username,
+            notes: `Ticket ${ticketNumber}${noteText ? ` · ${noteText}` : ''}`
+        });
         await recordAuditLog(connection, staffUser, 'room_placed_maintenance', 'room', room.roomNumber, ticketNumber);
     }
     return { room };
@@ -3567,6 +4831,16 @@ async function releaseRoomFromMaintenanceToHousekeeping(connection, roomId, tick
         nextStatus: 'dirty',
         changedBy: staffUser.username,
         notes: `Maintenance ${ticketNumber} completed; housekeeping cleaning required before check-in`
+    });
+    await recordRoomStatusHistory(connection, {
+        roomId,
+        sourceModule: 'maintenance',
+        previousOperationalStatus: 'maintenance',
+        nextOperationalStatus: 'cleaning',
+        previousHousekeepingStatus: 'maintenance',
+        nextHousekeepingStatus: 'dirty',
+        changedBy: staffUser.username,
+        notes: `Maintenance ${ticketNumber} resolved; returned to housekeeping`
     });
     await recordAuditLog(connection, staffUser, 'room_restored_to_housekeeping', 'room', room.roomNumber, ticketNumber);
     return true;
@@ -4436,7 +5710,61 @@ app.get('/api/admin/maintenance/reports', requireRole('manager', 'maintenance'),
     }
 });
 
+const bookingStatuses = ['pending', 'confirmed', 'checked_in', 'checked_out', 'no_show', 'cancelled', 'rejected'];
+
+function escapeLikePattern(value) {
+    return String(value).replace(/[!%_]/g, match => `!${match}`);
+}
+
 app.get('/api/admin/bookings', requireRole('manager', 'reception'), async (req, res, next) => {
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    const status = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+    const roomType = typeof req.query.roomType === 'string' ? req.query.roomType.trim() : '';
+    const from = typeof req.query.from === 'string' ? req.query.from.trim() : '';
+    const to = typeof req.query.to === 'string' ? req.query.to.trim() : '';
+
+    if (search.length > 120) {
+        return fail(res, 400, 'Search query is too long.');
+    }
+    if (status && !bookingStatuses.includes(status)) {
+        return fail(res, 400, 'Choose a valid booking status filter.');
+    }
+    if (roomType && !roomTypes.includes(roomType)) {
+        return fail(res, 400, 'Choose a valid room type filter.');
+    }
+    if ((from && !validDate(from)) || (to && !validDate(to)) || (from && to && from > to)) {
+        return fail(res, 400, 'Choose a valid booking date range.');
+    }
+
+    const whereClauses = [];
+    const params = [];
+    if (search) {
+        const pattern = `%${escapeLikePattern(search.toLowerCase())}%`;
+        whereClauses.push(
+            "(LOWER(booking_reference) LIKE ? ESCAPE '!' OR LOWER(customer_name) LIKE ? ESCAPE '!' OR LOWER(phone) LIKE ? ESCAPE '!' OR LOWER(email) LIKE ? ESCAPE '!')"
+        );
+        params.push(pattern, pattern, pattern, pattern);
+    }
+    if (status) {
+        whereClauses.push('status = ?');
+        params.push(status);
+    }
+    if (roomType) {
+        whereClauses.push('room_type = ?');
+        params.push(roomType);
+    }
+    if (from && to) {
+        whereClauses.push('check_in <= ? AND check_out >= ?');
+        params.push(to, from);
+    } else if (from) {
+        whereClauses.push('check_out >= ?');
+        params.push(from);
+    } else if (to) {
+        whereClauses.push('check_in <= ?');
+        params.push(to);
+    }
+    const whereSql = whereClauses.length ? ` WHERE ${whereClauses.join(' AND ')}` : '';
+
     try {
         const [rows] = await db.execute(
             `SELECT id, booking_reference AS bookingReference, customer_name AS customerName,
@@ -4444,8 +5772,13 @@ app.get('/api/admin/bookings', requireRole('manager', 'reception'), async (req, 
                     room_count AS roomCount, check_in AS checkIn, check_out AS checkOut, nights,
                     nightly_rate AS nightlyRate, total_price AS totalPrice, payment_method AS paymentMethod,
                     payment_status AS paymentStatus, status, special_requests AS specialRequests,
+                    DATE_FORMAT(checked_in_at, '%Y-%m-%d %H:%i:%s') AS checkedInAt,
+                    checked_in_by AS checkedInBy,
+                    DATE_FORMAT(checked_out_at, '%Y-%m-%d %H:%i:%s') AS checkedOutAt,
+                    checked_out_by AS checkedOutBy,
                     created_at AS createdAt
-             FROM agh_bookings ORDER BY created_at DESC LIMIT 200`
+             FROM agh_bookings${whereSql} ORDER BY created_at DESC LIMIT 200`,
+            params
         );
         const [assignments] = await db.execute(
             `SELECT booking_id AS bookingId, room_number AS roomNumber
@@ -4584,6 +5917,21 @@ app.patch('/api/admin/cancellation-requests/:id', requireRole('manager', 'recept
              SET status = ?, reviewed_at = CURRENT_TIMESTAMP WHERE id = ?`,
             [status, id]
         );
+        const cancelCustId = await resolveBookingCustomerId(connection, request.bookingId);
+        if (cancelCustId) {
+            await createNotification(connection, {
+                recipientScope: 'customer',
+                customerId: cancelCustId,
+                category: 'booking',
+                title: `Cancellation request ${status}`,
+                message: status === 'approved'
+                    ? 'Your booking cancellation request was approved and your reservation is now cancelled.'
+                    : 'Your booking cancellation request was declined. Contact the front desk for details.',
+                referenceType: 'booking',
+                referenceId: String(request.bookingId),
+                dedupKey: `cust:booking:cancel_dec:${id}:${status}`
+            });
+        }
         await connection.commit();
         res.json({ saved: true });
     } catch (error) {
@@ -4714,19 +6062,26 @@ app.post('/api/admin/bookings', requireRole('manager', 'reception'), async (req,
         }
         const nightlyRate = Number(room.nightlyRate);
         const totalPrice = nightlyRate * nights * body.roomCount;
+        if (!Number.isSafeInteger(totalPrice)) {
+            await connection.rollback();
+            return fail(res, 400, 'The booking total is outside the supported range.');
+        }
         const bookingReference = createReference('AGH');
         const [insert] = await connection.execute(
             `INSERT INTO agh_bookings
                 (booking_reference, customer_name, phone, email, room_type, assigned_floor,
                  guests, room_count, check_in, check_out, nights, nightly_rate, total_price,
-                 payment_method, payment_status, status, special_requests)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                 payment_method, payment_status, status, special_requests, checked_in_at, checked_in_by)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [bookingReference, body.customerName.trim(), body.phone.trim(), normalizedEmail,
                 body.roomType, assignedFloor, body.guests, body.roomCount, body.checkIn,
                 body.checkOut, nights, nightlyRate, totalPrice, body.paymentMethod,
-                paymentStatus, status, (body.specialRequests || '').trim()]
+                paymentStatus, status, (body.specialRequests || '').trim(),
+                status === 'checked_in' ? new Date().toISOString().slice(0, 19).replace('T', ' ') : null,
+                status === 'checked_in' ? req.staffUser.username : null]
         );
 
+        let assignedRoomIds = [];
         if (normalizedRooms && normalizedRooms.length > 0) {
             const assignResult = await assignRoomsToBooking(connection, {
                 id: insert.insertId,
@@ -4740,6 +6095,7 @@ app.post('/api/admin/bookings', requireRole('manager', 'reception'), async (req,
                 await connection.rollback();
                 return fail(res, assignResult.errorStatus, assignResult.error);
             }
+            assignedRoomIds = assignResult.roomIds;
         } else if (status === 'checked_in') {
             const [[roomUnitCount]] = await connection.execute(
                 'SELECT COUNT(*) AS unitCount FROM agh_rooms WHERE room_type = ? AND is_active = TRUE',
@@ -4748,6 +6104,22 @@ app.post('/api/admin/bookings', requireRole('manager', 'reception'), async (req,
             if (Number(roomUnitCount.unitCount) > 0) {
                 await connection.rollback();
                 return fail(res, 409, 'Assign specific clean room number(s) for immediate walk-in check-in.');
+            }
+        }
+
+        if (status === 'checked_in' && assignedRoomIds.length > 0) {
+            for (const rid of assignedRoomIds) {
+                await recordRoomStatusHistory(connection, {
+                    roomId: rid,
+                    bookingId: insert.insertId,
+                    sourceModule: 'walkin_check_in',
+                    previousOperationalStatus: 'available',
+                    nextOperationalStatus: 'occupied',
+                    previousHousekeepingStatus: 'clean',
+                    nextHousekeepingStatus: 'clean',
+                    changedBy: req.staffUser.username,
+                    notes: `Walk-in check-in (${bookingReference})`
+                });
             }
         }
 
@@ -4760,6 +6132,29 @@ app.post('/api/admin/bookings', requireRole('manager', 'reception'), async (req,
             );
         }
         await recordAuditLog(connection, req.staffUser, 'walkin_booking_created', 'booking', bookingReference, `${body.roomType} · ${status}`);
+        await createNotification(connection, {
+            recipientScope: 'admin',
+            targetRole: 'manager,reception',
+            category: 'booking',
+            title: status === 'checked_in' ? 'Walk-in check-in completed' : 'New walk-in reservation',
+            message: `${bookingReference} · ${body.customerName.trim()} · ${body.roomType} (${totalPrice} ETB)`,
+            referenceType: 'booking',
+            referenceId: bookingReference,
+            dedupKey: `admin:booking:created:${bookingReference}`
+        });
+        const walkinCustId = await resolveBookingCustomerId(connection, insert.insertId, normalizedEmail);
+        if (walkinCustId) {
+            await createNotification(connection, {
+                recipientScope: 'customer',
+                customerId: walkinCustId,
+                category: 'booking',
+                title: status === 'checked_in' ? 'Checked in to your stay' : 'Walk-in reservation recorded',
+                message: `Reservation ${bookingReference} (${body.roomType}, ${body.checkIn} to ${body.checkOut}) is ${status.replace('_', ' ')}.`,
+                referenceType: 'booking',
+                referenceId: bookingReference,
+                dedupKey: `cust:booking:created:${bookingReference}`
+            });
+        }
         await connection.commit();
         res.status(201).json({
             bookingReference,
@@ -4888,11 +6283,43 @@ app.patch('/api/admin/bookings/:reference', requireRole('manager', 'reception'),
             }
         }
 
+        const becomingCheckedIn = status === 'checked_in' && booking.status !== 'checked_in';
+        const becomingCheckedOut = status === 'checked_out' && booking.status !== 'checked_out';
         await connection.execute(
-            `UPDATE agh_bookings SET status = ?, payment_status = ?
+            `UPDATE agh_bookings SET status = ?, payment_status = ?,
+                 checked_in_at = IF(?, COALESCE(checked_in_at, UTC_TIMESTAMP()), checked_in_at),
+                 checked_in_by = IF(?, COALESCE(checked_in_by, ?), checked_in_by),
+                 checked_out_at = IF(?, COALESCE(checked_out_at, UTC_TIMESTAMP()), checked_out_at),
+                 checked_out_by = IF(?, COALESCE(checked_out_by, ?), checked_out_by)
              WHERE id = ?`,
-            [status, paymentStatus, booking.id]
+            [
+                status,
+                paymentStatus,
+                becomingCheckedIn ? 1 : 0,
+                becomingCheckedIn ? 1 : 0,
+                req.staffUser.username,
+                becomingCheckedOut ? 1 : 0,
+                becomingCheckedOut ? 1 : 0,
+                req.staffUser.username,
+                booking.id
+            ]
         );
+
+        if (becomingCheckedIn && activeRoomIds.length > 0) {
+            for (const rid of activeRoomIds) {
+                await recordRoomStatusHistory(connection, {
+                    roomId: rid,
+                    bookingId: booking.id,
+                    sourceModule: 'check_in',
+                    previousOperationalStatus: 'reserved',
+                    nextOperationalStatus: 'occupied',
+                    previousHousekeepingStatus: 'clean',
+                    nextHousekeepingStatus: 'clean',
+                    changedBy: req.staffUser.username,
+                    notes: `Guest checked in (${req.params.reference})`
+                });
+            }
+        }
 
         if (status === 'checked_out' && activeRoomIds.length > 0) {
             const idPlaceholders = activeRoomIds.map(() => '?').join(',');
@@ -4907,12 +6334,79 @@ app.patch('/api/admin/bookings/:reference', requireRole('manager', 'reception'),
                 req.staffUser.username,
                 `Check-out turnover for ${req.params.reference}`
             );
+            if (becomingCheckedOut) {
+                for (const rid of activeRoomIds) {
+                    await recordRoomStatusHistory(connection, {
+                        roomId: rid,
+                        bookingId: booking.id,
+                        sourceModule: 'check_out',
+                        previousOperationalStatus: 'occupied',
+                        nextOperationalStatus: 'cleaning',
+                        previousHousekeepingStatus: 'clean',
+                        nextHousekeepingStatus: 'dirty',
+                        changedBy: req.staffUser.username,
+                        notes: `Guest checked out (${req.params.reference}); marked dirty`
+                    });
+                }
+            }
         }
         if (['cancelled', 'rejected', 'no_show'].includes(status)) {
             await connection.execute(
                 'DELETE FROM agh_booking_room_assignments WHERE booking_id = ?',
                 [booking.id]
             );
+        }
+        if (['cancelled', 'rejected'].includes(status)) {
+            await connection.execute(
+                `UPDATE agh_booking_cancellation_requests
+                 SET status = ?, reviewed_at = CURRENT_TIMESTAMP
+                 WHERE booking_id = ? AND status = 'pending'`,
+                [status === 'cancelled' ? 'approved' : 'rejected', booking.id]
+            );
+        }
+
+        if (status !== booking.status) {
+            const bookingCustomerId = await resolveBookingCustomerId(connection, booking.id);
+            if (bookingCustomerId) {
+                const statusTitleMap = {
+                    confirmed: 'Reservation confirmed',
+                    checked_in: 'Welcome — check-in complete',
+                    checked_out: 'Check-out complete — thank you',
+                    cancelled: 'Reservation cancelled',
+                    rejected: 'Reservation could not be confirmed',
+                    no_show: 'Reservation marked no-show'
+                };
+                const statusMessageMap = {
+                    confirmed: `Reservation ${req.params.reference} (${booking.checkIn} to ${booking.checkOut}) is confirmed.`,
+                    checked_in: `You are checked in for ${req.params.reference}. Enjoy your stay at Aderavanta Grand Hotel.`,
+                    checked_out: `Thank you for staying with us (${req.params.reference}). Your completed stay is now eligible for guest feedback.`,
+                    cancelled: `Reservation ${req.params.reference} has been cancelled.`,
+                    rejected: `Reservation ${req.params.reference} could not be confirmed.`,
+                    no_show: `Reservation ${req.params.reference} was marked as a no-show.`
+                };
+                await createNotification(connection, {
+                    recipientScope: 'customer',
+                    customerId: bookingCustomerId,
+                    category: 'booking',
+                    title: statusTitleMap[status] || `Reservation updated (${status})`,
+                    message: statusMessageMap[status] || `Reservation ${req.params.reference} status is now ${status}.`,
+                    referenceType: 'booking',
+                    referenceId: req.params.reference,
+                    dedupKey: `cust:booking:status:${req.params.reference}:${status}`
+                });
+            }
+            if (status === 'checked_out') {
+                await createNotification(connection, {
+                    recipientScope: 'admin',
+                    targetRole: 'manager,reception,housekeeping',
+                    category: 'booking',
+                    title: 'Guest checked out — room turnover queued',
+                    message: `${req.params.reference} checked out; assigned room(s) marked dirty for housekeeping.`,
+                    referenceType: 'booking',
+                    referenceId: req.params.reference,
+                    dedupKey: `admin:booking:checkout:${req.params.reference}`
+                });
+            }
         }
 
         await connection.commit();
@@ -5017,6 +6511,28 @@ app.post('/api/admin/bookings/:reference/transfer', requireRole('manager', 'rece
             req.staffUser.username,
             `Room transfer from ${fromNum} to ${toNum} (${req.params.reference})`
         );
+        await recordRoomStatusHistory(connection, {
+            roomId: Number(currentAssignment[0].roomId),
+            bookingId: booking.id,
+            sourceModule: 'room_transfer',
+            previousOperationalStatus: 'occupied',
+            nextOperationalStatus: 'cleaning',
+            previousHousekeepingStatus: 'clean',
+            nextHousekeepingStatus: 'dirty',
+            changedBy: req.staffUser.username,
+            notes: `Transferred out (${fromNum} -> ${toNum})`
+        });
+        await recordRoomStatusHistory(connection, {
+            roomId: target.id,
+            bookingId: booking.id,
+            sourceModule: 'room_transfer',
+            previousOperationalStatus: 'available',
+            nextOperationalStatus: 'occupied',
+            previousHousekeepingStatus: target.housekeepingStatus,
+            nextHousekeepingStatus: target.housekeepingStatus,
+            changedBy: req.staffUser.username,
+            notes: `Transferred in (${fromNum} -> ${toNum})`
+        });
         await recordAuditLog(
             connection,
             req.staffUser,
@@ -5044,6 +6560,10 @@ app.get('/api/admin/bookings/:reference/invoice', requireRole('manager', 'recept
                     check_out AS checkOut, nights, nightly_rate AS nightlyRate,
                     total_price AS totalPrice, payment_method AS paymentMethod,
                     payment_status AS paymentStatus, status,
+                    DATE_FORMAT(checked_in_at, '%Y-%m-%d %H:%i:%s') AS checkedInAt,
+                    checked_in_by AS checkedInBy,
+                    DATE_FORMAT(checked_out_at, '%Y-%m-%d %H:%i:%s') AS checkedOutAt,
+                    checked_out_by AS checkedOutBy,
                     DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS createdAt
              FROM agh_bookings WHERE booking_reference = ? LIMIT 1`,
             [req.params.reference]
@@ -5056,38 +6576,232 @@ app.get('/api/admin/bookings/:reference/invoice', requireRole('manager', 'recept
     }
 });
 
-app.get('/api/admin/menu', requireRole('manager', 'kitchen'), async (req, res, next) => {
+const parseMenuImageBody = express.raw({
+    type: Array.from(menuImageTypes.keys()),
+    limit: '5mb'
+});
+
+function parseMenuImageRequest(req, res, next) {
+    parseMenuImageBody(req, res, error => {
+        if (error && error.type === 'entity.too.large') {
+            return fail(res, 413, 'Menu images must be 5 MB or smaller.');
+        }
+        if (error) return next(error);
+        next();
+    });
+}
+
+app.get('/api/admin/menu/categories', requireRole('manager', 'kitchen'), async (req, res, next) => {
     try {
-        const [items] = await db.execute(
-            `SELECT id, item_type AS type, name, description, category, price, image,
-                    is_active AS active
-             FROM agh_menu_items ORDER BY item_type, category, name`
+        const [categories] = await db.execute(
+            `SELECT category.id, category.name, category.is_active AS active,
+                    COUNT(item.id) AS itemCount
+             FROM agh_menu_categories AS category
+             LEFT JOIN agh_menu_items AS item
+               ON item.category = category.name
+              AND (item.is_demo = FALSE OR ? = TRUE)
+             GROUP BY category.id, category.name, category.is_active
+             ORDER BY category.name`,
+            [isDemoDataMode()]
         );
-        res.json(items.map(item => ({
-            ...item,
-            id: Number(item.id),
-            price: Number(item.price),
-            active: Boolean(item.active)
+        res.json(categories.map(category => ({
+            ...category,
+            id: Number(category.id),
+            active: Boolean(category.active),
+            itemCount: Number(category.itemCount)
         })));
     } catch (error) {
         next(error);
     }
 });
 
-app.post('/api/admin/menu', requireRole('manager', 'kitchen'), async (req, res, next) => {
-    const { type, name, description, category, price, image = '' } = req.body || {};
-    if (!['food', 'drink'].includes(type) || !stringValue(name, 2, 100) ||
-        !stringValue(description, 2, 500) || !menuCategories.includes(category) ||
-        !Number.isSafeInteger(price) || price < 1 || price > 1000000 ||
-        typeof image !== 'string' || image.length > 500 ||
-        !validImageUrl(image)) {
-        return fail(res, 400, 'Provide valid menu item details and an HTTPS image URL.');
+app.post('/api/admin/menu/categories', requireRole('manager'), async (req, res, next) => {
+    const { name } = req.body || {};
+    if (!isValidMenuCategoryName(name)) {
+        return fail(res, 400, 'Provide a category name between 2 and 60 characters.');
     }
     try {
         const [result] = await db.execute(
-            `INSERT INTO agh_menu_items (item_type, name, description, category, price, image)
-             VALUES (?, ?, ?, ?, ?, ?)`,
-            [type, name.trim(), description.trim(), category, price, image]
+            'INSERT INTO agh_menu_categories (name) VALUES (?)',
+            [name.trim()]
+        );
+        res.status(201).json({ id: Number(result.insertId), name: name.trim() });
+    } catch (error) {
+        if (isDuplicateEntryError(error)) return fail(res, 409, 'That menu category already exists.');
+        next(error);
+    }
+});
+
+app.put('/api/admin/menu/categories/:id', requireRole('manager'), async (req, res, next) => {
+    const id = Number(req.params.id);
+    const { name } = req.body || {};
+    if (!Number.isSafeInteger(id) || id < 1 || !isValidMenuCategoryName(name)) {
+        return fail(res, 400, 'Provide a valid category ID and name.');
+    }
+
+    let connection;
+    try {
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+        const [rows] = await connection.execute(
+            'SELECT name FROM agh_menu_categories WHERE id = ? FOR UPDATE',
+            [id]
+        );
+        if (!rows[0]) {
+            await connection.rollback();
+            return fail(res, 404, 'Menu category not found.');
+        }
+        const previousName = rows[0].name;
+        const nextName = name.trim();
+        await connection.execute(
+            'UPDATE agh_menu_categories SET name = ? WHERE id = ?',
+            [nextName, id]
+        );
+        await connection.execute(
+            'UPDATE agh_menu_items SET category = ? WHERE category = ?',
+            [nextName, previousName]
+        );
+        await connection.commit();
+        res.json({ saved: true });
+    } catch (error) {
+        if (connection) await connection.rollback();
+        if (isDuplicateEntryError(error)) return fail(res, 409, 'That menu category already exists.');
+        next(error);
+    } finally {
+        if (connection) connection.release();
+    }
+});
+
+app.patch('/api/admin/menu/categories/:id', requireRole('manager'), async (req, res, next) => {
+    const id = Number(req.params.id);
+    const { active } = req.body || {};
+    if (!Number.isSafeInteger(id) || id < 1 || typeof active !== 'boolean') {
+        return fail(res, 400, 'Provide a valid category and active state.');
+    }
+    try {
+        const [result] = await db.execute(
+            'UPDATE agh_menu_categories SET is_active = ? WHERE id = ?',
+            [active, id]
+        );
+        if (!await existsWhenUnchanged(
+            result,
+            'SELECT id FROM agh_menu_categories WHERE id = ?',
+            [id]
+        )) return fail(res, 404, 'Menu category not found.');
+        res.json({ saved: true });
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.delete('/api/admin/menu/categories/:id', requireRole('manager'), async (req, res, next) => {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id < 1) return fail(res, 400, 'Provide a valid category ID.');
+    let connection;
+    try {
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+        const [rows] = await connection.execute(
+            'SELECT name FROM agh_menu_categories WHERE id = ? FOR UPDATE',
+            [id]
+        );
+        if (!rows[0]) {
+            await connection.rollback();
+            return fail(res, 404, 'Menu category not found.');
+        }
+        const [items] = await connection.execute(
+            'SELECT id FROM agh_menu_items WHERE category = ? LIMIT 1 FOR UPDATE',
+            [rows[0].name]
+        );
+        if (items.length) {
+            await connection.rollback();
+            return fail(res, 409, 'Move or delete its menu items before deleting this category.');
+        }
+        await connection.execute('DELETE FROM agh_menu_categories WHERE id = ?', [id]);
+        await connection.commit();
+        res.json({ deleted: true });
+    } catch (error) {
+        if (connection) await connection.rollback();
+        next(error);
+    } finally {
+        if (connection) connection.release();
+    }
+});
+
+app.post('/api/admin/menu/images', requireRole('manager'), parseMenuImageRequest, async (req, res, next) => {
+    const mediaType = String(req.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+    const imageType = menuImageTypes.get(mediaType);
+    if (!imageType || !Buffer.isBuffer(req.body) || req.body.length === 0 ||
+        !imageType.signature(req.body)) {
+        return fail(res, 415, 'Upload a valid JPEG, PNG, or WebP image.');
+    }
+    const filename = `${crypto.randomBytes(16).toString('hex')}.${imageType.extension}`;
+    try {
+        await fs.mkdir(menuImageDirectory, { recursive: true });
+        await fs.writeFile(path.join(menuImageDirectory, filename), req.body, {
+            flag: 'wx',
+            mode: 0o644
+        });
+        res.status(201).json({ image: `/menu-images/${filename}` });
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.get('/api/admin/menu', requireRole('manager', 'kitchen'), async (req, res, next) => {
+    try {
+        const [items] = await db.execute(
+            `SELECT id, item_type AS type, name, description, category, price, image,
+                    is_active AS active, is_available AS available, is_demo AS isDemo
+             FROM agh_menu_items
+             WHERE is_demo = FALSE OR ? = TRUE
+             ORDER BY item_type, category, name`,
+            [isDemoDataMode()]
+        );
+        res.set('X-Menu-Pricing-Mode', isDemoDataMode() ? 'demo' : 'standard');
+        res.json(items.map(item => ({
+            ...item,
+            id: Number(item.id),
+            price: Number(item.price),
+            active: Boolean(item.active),
+            available: Boolean(item.available),
+            isDemo: Boolean(item.isDemo)
+        })));
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.post('/api/admin/menu', requireRole('manager'), async (req, res, next) => {
+    const {
+        type,
+        name,
+        description,
+        category,
+        price,
+        image = '',
+        active = true,
+        available = true
+    } = req.body || {};
+    const priceCents = menuPriceToCents(price);
+    if (!['food', 'drink'].includes(type) || !stringValue(name, 2, 100) ||
+        !stringValue(description, 2, 500) || !isValidMenuCategoryName(category) ||
+        priceCents === null || typeof image !== 'string' || image.length > 500 ||
+        !validImageUrl(image) || typeof active !== 'boolean' || typeof available !== 'boolean') {
+        return fail(res, 400, 'Provide valid menu details, a price with up to two decimals, and an HTTPS image URL.');
+    }
+    try {
+        const [categories] = await db.execute(
+            'SELECT id FROM agh_menu_categories WHERE name = ? AND is_active = TRUE LIMIT 1',
+            [category.trim()]
+        );
+        if (!categories.length) return fail(res, 400, 'Choose an active menu category.');
+        const [result] = await db.execute(
+            `INSERT INTO agh_menu_items
+                (item_type, name, description, category, price, image, is_active, is_available, is_demo)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [type, name.trim(), description.trim(), category.trim(), priceCents / 100,
+                image, active, available, isDemoDataMode()]
         );
         res.status(201).json({ id: Number(result.insertId) });
     } catch (error) {
@@ -5095,28 +6809,35 @@ app.post('/api/admin/menu', requireRole('manager', 'kitchen'), async (req, res, 
     }
 });
 
-app.put('/api/admin/menu/:id', requireRole('manager', 'kitchen'), async (req, res, next) => {
-    const { type, name, description, category, price, image = '', active } = req.body || {};
+app.put('/api/admin/menu/:id', requireRole('manager'), async (req, res, next) => {
+    const { type, name, description, category, price, image = '', active, available } = req.body || {};
     const id = Number(req.params.id);
+    const priceCents = menuPriceToCents(price);
     if (!Number.isSafeInteger(id) || id < 1 || !['food', 'drink'].includes(type) ||
         !stringValue(name, 2, 100) || !stringValue(description, 2, 500) ||
-        !menuCategories.includes(category) || !Number.isSafeInteger(price) ||
-        price < 1 || price > 1000000 || typeof image !== 'string' || image.length > 500 ||
-        !validImageUrl(image) ||
-        typeof active !== 'boolean') {
-        return fail(res, 400, 'Provide valid menu item details and an HTTPS image URL.');
+        !isValidMenuCategoryName(category) || priceCents === null ||
+        typeof image !== 'string' || image.length > 500 || !validImageUrl(image) ||
+        typeof active !== 'boolean' || typeof available !== 'boolean') {
+        return fail(res, 400, 'Provide valid menu details, a price with up to two decimals, and an HTTPS image URL.');
     }
     try {
+        const [categories] = await db.execute(
+            'SELECT id FROM agh_menu_categories WHERE name = ? AND is_active = TRUE LIMIT 1',
+            [category.trim()]
+        );
+        if (!categories.length) return fail(res, 400, 'Choose an active menu category.');
         const [result] = await db.execute(
             `UPDATE agh_menu_items
-             SET item_type = ?, name = ?, description = ?, category = ?, price = ?, image = ?, is_active = ?
-             WHERE id = ?`,
-            [type, name.trim(), description.trim(), category, price, image, active, id]
+             SET item_type = ?, name = ?, description = ?, category = ?, price = ?,
+                 image = ?, is_active = ?, is_available = ?
+             WHERE id = ? AND (is_demo = FALSE OR ? = TRUE)`,
+            [type, name.trim(), description.trim(), category.trim(), priceCents / 100,
+                image, active, available, id, isDemoDataMode()]
         );
         if (!await existsWhenUnchanged(
             result,
-            'SELECT id FROM agh_menu_items WHERE id = ?',
-            [id]
+            'SELECT id FROM agh_menu_items WHERE id = ? AND (is_demo = FALSE OR ? = TRUE)',
+            [id, isDemoDataMode()]
         )) return fail(res, 404, 'Menu item not found.');
         res.json({ saved: true });
     } catch (error) {
@@ -5125,24 +6846,68 @@ app.put('/api/admin/menu/:id', requireRole('manager', 'kitchen'), async (req, re
 });
 
 app.patch('/api/admin/menu/:id', requireRole('manager', 'kitchen'), async (req, res, next) => {
-    const { active } = req.body || {};
     const id = Number(req.params.id);
-    if (!Number.isSafeInteger(id) || id < 1 || typeof active !== 'boolean') {
-        return fail(res, 400, 'Provide a valid menu item and active state.');
+    const { active, available } = req.body || {};
+    const changesActive = typeof active === 'boolean' && available === undefined;
+    const changesAvailability = typeof available === 'boolean' && active === undefined;
+    if (!Number.isSafeInteger(id) || id < 1 || (!changesActive && !changesAvailability)) {
+        return fail(res, 400, 'Provide one valid menu item status.');
     }
+    const column = changesActive ? 'is_active' : 'is_available';
+    const value = changesActive ? active : available;
     try {
         const [result] = await db.execute(
-            'UPDATE agh_menu_items SET is_active = ? WHERE id = ?',
-            [active, id]
+            `UPDATE agh_menu_items SET ${column} = ?
+             WHERE id = ? AND (is_demo = FALSE OR ? = TRUE)`,
+            [value, id, isDemoDataMode()]
         );
         if (!await existsWhenUnchanged(
             result,
-            'SELECT id FROM agh_menu_items WHERE id = ?',
-            [id]
+            'SELECT id FROM agh_menu_items WHERE id = ? AND (is_demo = FALSE OR ? = TRUE)',
+            [id, isDemoDataMode()]
         )) return fail(res, 404, 'Menu item not found.');
         res.json({ saved: true });
     } catch (error) {
         next(error);
+    }
+});
+
+app.delete('/api/admin/menu/:id', requireRole('manager'), async (req, res, next) => {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id < 1) return fail(res, 400, 'Provide a valid menu item ID.');
+    let connection;
+    try {
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+        const [items] = await connection.execute(
+            `SELECT id FROM agh_menu_items
+             WHERE id = ? AND (is_demo = FALSE OR ? = TRUE) FOR UPDATE`,
+            [id, isDemoDataMode()]
+        );
+        if (!items.length) {
+            await connection.rollback();
+            return fail(res, 404, 'Menu item not found.');
+        }
+        const [orders] = await connection.execute(
+            'SELECT id FROM agh_restaurant_order_items WHERE menu_item_id = ? LIMIT 1 FOR UPDATE',
+            [id]
+        );
+        if (orders.length) {
+            await connection.execute(
+                'UPDATE agh_menu_items SET is_active = FALSE, is_available = FALSE WHERE id = ?',
+                [id]
+            );
+            await connection.commit();
+            return res.json({ deleted: false, archived: true });
+        }
+        await connection.execute('DELETE FROM agh_menu_items WHERE id = ?', [id]);
+        await connection.commit();
+        res.json({ deleted: true, archived: false });
+    } catch (error) {
+        if (connection) await connection.rollback();
+        next(error);
+    } finally {
+        if (connection) connection.release();
     }
 });
 
@@ -5151,7 +6916,8 @@ app.get('/api/admin/orders', requireRole('manager', 'kitchen'), async (req, res,
         const [orders] = await db.execute(
             `SELECT id, order_number AS orderNumber, customer_name AS customerName, phone,
                     service_type AS serviceType, room_number AS roomNumber,
-                    table_number AS tableNumber, total_price AS totalPrice, status,
+                    table_number AS tableNumber, total_price AS totalPrice,
+                    special_instructions AS specialInstructions, status,
                     created_at AS createdAt
              FROM agh_restaurant_orders ORDER BY created_at DESC LIMIT 200`
         );
@@ -5217,6 +6983,42 @@ app.patch('/api/admin/orders/:number', requireRole('manager', 'kitchen'), async 
             'UPDATE agh_restaurant_orders SET status = ? WHERE order_number = ?',
             [status, req.params.number]
         );
+        if (status !== current.status) {
+            const [linkedOrders] = await db.execute(
+                `SELECT o.id, co.customer_id AS customerId
+                 FROM agh_restaurant_orders o
+                 LEFT JOIN agh_customer_orders co ON co.order_id = o.id
+                 WHERE o.order_number = ? LIMIT 1`,
+                [req.params.number]
+            );
+            const orderCustId = linkedOrders && linkedOrders[0] && linkedOrders[0].customerId
+                ? Number(linkedOrders[0].customerId)
+                : null;
+            if (orderCustId) {
+                await createNotification(db, {
+                    recipientScope: 'customer',
+                    customerId: orderCustId,
+                    category: 'order',
+                    title: `Restaurant order ${status}`,
+                    message: `Your order ${req.params.number} is now ${status}.`,
+                    referenceType: 'order',
+                    referenceId: req.params.number,
+                    dedupKey: `cust:order:status:${req.params.number}:${status}`
+                });
+            }
+            if (status === 'ready' || status === 'cancelled') {
+                await createNotification(db, {
+                    recipientScope: 'admin',
+                    targetRole: status === 'ready' ? 'manager,kitchen,reception' : 'manager,kitchen',
+                    category: 'order',
+                    title: status === 'ready' ? 'Restaurant order ready' : 'Restaurant order cancelled',
+                    message: `Order ${req.params.number} moved to ${status}.`,
+                    referenceType: 'order',
+                    referenceId: req.params.number,
+                    dedupKey: `admin:order:status:${req.params.number}:${status}`
+                });
+            }
+        }
         res.json({ saved: true });
     } catch (error) {
         next(error);
@@ -5224,53 +7026,225 @@ app.patch('/api/admin/orders/:number', requireRole('manager', 'kitchen'), async 
 });
 
 app.get('/api/admin/reviews', requireRole('manager', 'reception'), async (req, res, next) => {
+    const status = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+    const ratingRaw = typeof req.query.rating === 'string' ? req.query.rating.trim() : '';
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    const rating = ratingRaw ? Number(ratingRaw) : null;
+    if ((status && !['pending', 'published', 'rejected'].includes(status)) ||
+        (ratingRaw && (!Number.isSafeInteger(rating) || rating < 1 || rating > 5)) ||
+        search.length > 120) {
+        return fail(res, 400, 'Provide valid review moderation filter parameters.');
+    }
     try {
+        const filters = [];
+        const params = [];
+        if (status) {
+            filters.push('status = ?');
+            params.push(status);
+        }
+        if (rating !== null) {
+            filters.push('rating = ?');
+            params.push(rating);
+        }
+        if (search) {
+            const pattern = `%${escapeLikePattern(search)}%`;
+            filters.push("(guest_name LIKE ? ESCAPE '!' OR review_text LIKE ? ESCAPE '!' OR COALESCE(admin_response, '') LIKE ? ESCAPE '!')");
+            params.push(pattern, pattern, pattern);
+        }
+        const whereClause = filters.length ? `WHERE ${filters.join(' AND ')}` : '';
         const [rows] = await db.execute(
             `SELECT id, guest_name AS guestName, rating, review_text AS reviewText,
+                    cleanliness_rating AS cleanlinessRating,
+                    service_rating AS serviceRating, food_rating AS foodRating,
+                    booking_id IS NOT NULL AS verifiedStay,
+                    admin_response AS adminResponse,
+                    DATE_FORMAT(responded_at, '%Y-%m-%d %H:%i:%s') AS respondedAt,
+                    moderated_by AS moderatedBy,
+                    DATE_FORMAT(moderated_at, '%Y-%m-%d %H:%i:%s') AS moderatedAt,
                     status, DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS createdAt
-             FROM agh_reviews ORDER BY created_at DESC LIMIT 300`
+             FROM agh_reviews ${whereClause ? `${whereClause} ` : ''}ORDER BY created_at DESC LIMIT 300`,
+            params
         );
-        res.json(rows.map(row => ({ ...row, id: Number(row.id), rating: Number(row.rating) })));
+        res.json(rows.map(row => ({
+            ...row,
+            id: Number(row.id),
+            rating: Number(row.rating),
+            cleanlinessRating: row.cleanlinessRating === null ? null : Number(row.cleanlinessRating),
+            serviceRating: row.serviceRating === null ? null : Number(row.serviceRating),
+            foodRating: row.foodRating === null ? null : Number(row.foodRating),
+            verifiedStay: Boolean(row.verifiedStay)
+        })));
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.get('/api/admin/reviews/analytics', requireRole('manager', 'reception'), async (req, res, next) => {
+    try {
+        const [[stats]] = await db.execute(
+            `SELECT COUNT(*) AS reviewCount,
+                    COALESCE(AVG(rating), 0) AS averageRating,
+                    COALESCE(AVG(cleanliness_rating), 0) AS averageCleanliness,
+                    COALESCE(AVG(service_rating), 0) AS averageService,
+                    COALESCE(AVG(food_rating), 0) AS averageFood,
+                    COALESCE(SUM(rating >= 4), 0) AS positiveCount,
+                    COALESCE(SUM(rating <= 2), 0) AS negativeCount,
+                    COALESCE(SUM(cleanliness_rating <= 2), 0) AS cleanlinessIssues,
+                    COALESCE(SUM(service_rating <= 2), 0) AS serviceIssues,
+                    COALESCE(SUM(food_rating <= 2), 0) AS foodIssues,
+                    COALESCE(SUM(status = 'pending'), 0) AS pendingCount,
+                    COALESCE(SUM(status = 'published'), 0) AS publishedCount,
+                    COALESCE(SUM(status = 'rejected'), 0) AS rejectedCount
+             FROM agh_reviews WHERE status IN ('published', 'pending', 'rejected')`
+        );
+        const problemCategories = [
+            { category: 'Room cleanliness', count: Number(stats.cleanlinessIssues) },
+            { category: 'Staff service', count: Number(stats.serviceIssues) },
+            { category: 'Food quality', count: Number(stats.foodIssues) }
+        ].sort((left, right) => right.count - left.count);
+        res.json({
+            reviewCount: Number(stats.reviewCount),
+            averageRatings: {
+                overall: Number(stats.averageRating),
+                cleanliness: Number(stats.averageCleanliness),
+                staffService: Number(stats.averageService),
+                foodQuality: Number(stats.averageFood)
+            },
+            positiveCount: Number(stats.positiveCount),
+            negativeCount: Number(stats.negativeCount),
+            statusCounts: {
+                pending: Number(stats.pendingCount || 0),
+                published: Number(stats.publishedCount || 0),
+                rejected: Number(stats.rejectedCount || 0)
+            },
+            problemCategories
+        });
     } catch (error) {
         next(error);
     }
 });
 
 app.patch('/api/admin/reviews/:id', requireRole('manager', 'reception'), async (req, res, next) => {
-    const { status } = req.body || {};
+    const { status, adminResponse } = req.body || {};
     const id = Number(req.params.id);
-    if (!Number.isSafeInteger(id) || id < 1 || !['pending', 'published', 'rejected'].includes(status)) {
-        return fail(res, 400, 'Choose a valid review and moderation status.');
+    if (!Number.isSafeInteger(id) || id < 1 ||
+        !['pending', 'published', 'rejected'].includes(status) ||
+        (adminResponse !== undefined && adminResponse !== null &&
+            (typeof adminResponse !== 'string' || adminResponse.length > 1000))) {
+        return fail(res, 400, 'Choose a valid review and moderation status, with a response of up to 1000 characters.');
     }
     try {
-        const [result] = await db.execute(
-            'UPDATE agh_reviews SET status = ? WHERE id = ?',
-            [status, id]
-        );
+        const responseProvided = adminResponse !== undefined;
+        const normalizedResponse = typeof adminResponse === 'string' && adminResponse.trim()
+            ? adminResponse.trim()
+            : null;
+        const [result] = responseProvided
+            ? await db.execute(
+                `UPDATE agh_reviews
+                 SET status = ?, admin_response = ?,
+                     responded_at = IF(? IS NULL, NULL, CURRENT_TIMESTAMP)
+                 WHERE id = ?`,
+                [status, normalizedResponse, normalizedResponse, id]
+            )
+            : await db.execute(
+                'UPDATE agh_reviews SET status = ? WHERE id = ?',
+                [status, id]
+            );
         if (!await existsWhenUnchanged(
             result,
             'SELECT id FROM agh_reviews WHERE id = ?',
             [id]
         )) return fail(res, 404, 'Review not found.');
+        await db.execute(
+            'UPDATE agh_reviews SET moderated_by = ?, moderated_at = CURRENT_TIMESTAMP WHERE id = ?',
+            [req.staffUser.username, id]
+        );
+        await recordAuditLog(
+            db,
+            req.staffUser,
+            'review_moderated',
+            'review',
+            id,
+            `Status: ${status}${normalizedResponse ? ' · hotel response saved' : ''}`
+        );
+        const [reviewRows] = await db.execute(
+            'SELECT customer_id AS customerId FROM agh_reviews WHERE id = ? LIMIT 1',
+            [id]
+        );
+        const reviewCustomerId = reviewRows && reviewRows[0] && reviewRows[0].customerId
+            ? Number(reviewRows[0].customerId)
+            : null;
+        if (reviewCustomerId && (status !== 'pending' || normalizedResponse)) {
+            const responseHash = computeFinanceHash({ status, normalizedResponse }).slice(0, 12);
+            const title = status === 'published'
+                ? (normalizedResponse ? 'Your review was published with a hotel reply' : 'Your review was published')
+                : status === 'rejected'
+                    ? 'Update on your submitted review'
+                    : 'The hotel responded to your review';
+            const message = normalizedResponse
+                ? `Hotel response: "${normalizedResponse.slice(0, 320)}"`
+                : `Your feedback status has been updated to ${status}.`;
+            await createNotification(db, {
+                recipientScope: 'customer',
+                customerId: reviewCustomerId,
+                category: 'review',
+                title,
+                message,
+                referenceType: 'review',
+                referenceId: String(id),
+                dedupKey: `cust:review:mod:${id}:${status}:${responseHash}`
+            });
+        }
         res.json({ saved: true });
     } catch (error) {
         next(error);
     }
 });
 
-app.get('/api/admin/payments', requireRole('manager', 'reception'), async (req, res, next) => {
+app.get('/api/admin/payments', requireRole('manager', 'reception', 'accountant'), async (req, res, next) => {
+    const targetType = typeof req.query.targetType === 'string' ? req.query.targetType.trim() : '';
+    const method = typeof req.query.method === 'string' ? req.query.method.trim() : '';
+    const from = typeof req.query.from === 'string' ? req.query.from.trim() : '';
+    const to = typeof req.query.to === 'string' ? req.query.to.trim() : '';
+    if ((targetType && !['booking', 'order', 'other'].includes(targetType)) ||
+        (method && !paymentMethods.includes(method)) ||
+        (from && !validDate(from)) || (to && !validDate(to)) || (from && to && from > to)) {
+        return fail(res, 400, 'Choose valid payment filter options.');
+    }
+    const whereClauses = [];
+    const params = [];
+    if (targetType === 'booking') whereClauses.push('p.booking_id IS NOT NULL');
+    else if (targetType === 'order') whereClauses.push('p.order_id IS NOT NULL');
+    else if (targetType === 'other') whereClauses.push('p.booking_id IS NULL AND p.order_id IS NULL');
+    if (method) {
+        whereClauses.push('p.method = ?');
+        params.push(method);
+    }
+    if (from && to) {
+        whereClauses.push('p.paid_at BETWEEN ? AND ?');
+        params.push(from, to);
+    } else if (from) {
+        whereClauses.push('p.paid_at >= ?');
+        params.push(from);
+    } else if (to) {
+        whereClauses.push('p.paid_at <= ?');
+        params.push(to);
+    }
+    const whereSql = whereClauses.length ? ` WHERE ${whereClauses.join(' AND ')}` : '';
     try {
         const [rows] = await db.execute(
             `SELECT p.id, p.receipt_number AS receiptNumber, p.payment_type AS paymentType,
                     p.method, p.amount, p.reference_code AS referenceCode, p.notes,
                     p.recorded_by AS recordedBy, p.paid_at AS paidAt,
+                    p.income_category AS incomeCategory, p.income_title AS incomeTitle,
                     DATE_FORMAT(p.created_at, '%Y-%m-%d %H:%i:%s') AS createdAt,
                     b.booking_reference AS bookingReference, b.customer_name AS bookingGuest,
                     o.order_number AS orderNumber, o.customer_name AS orderGuest
              FROM agh_payments p
              LEFT JOIN agh_bookings b ON b.id = p.booking_id
-             LEFT JOIN agh_restaurant_orders o ON o.id = p.order_id
-             ORDER BY p.paid_at DESC, p.id DESC LIMIT 200`
+             LEFT JOIN agh_restaurant_orders o ON o.id = p.order_id${whereSql}
+             ORDER BY p.paid_at DESC, p.id DESC LIMIT 200`,
+            params
         );
         res.json(rows.map(row => ({
             ...row,
@@ -5282,7 +7256,7 @@ app.get('/api/admin/payments', requireRole('manager', 'reception'), async (req, 
     }
 });
 
-app.get('/api/admin/payment-intents', requireRole('manager', 'reception'), async (req, res, next) => {
+app.get('/api/admin/payment-intents', requireRole('manager', 'reception', 'accountant'), async (req, res, next) => {
     try {
         const [rows] = await db.execute(
             `SELECT i.id, i.tx_ref AS txRef, i.provider, i.amount, i.currency,
@@ -5307,17 +7281,156 @@ app.get('/api/admin/payment-intents', requireRole('manager', 'reception'), async
     }
 });
 
-app.post('/api/admin/payments', requireRole('manager', 'reception'), async (req, res, next) => {
+async function recordOtherIncomeTransaction(req, {
+    incomeCategory,
+    incomeTitle,
+    method,
+    amount,
+    referenceCode = '',
+    notes = '',
+    paidAt = hotelToday(),
+    idempotencyKey
+}) {
+    const cleanRef = referenceCode.trim();
+    const cleanNotes = notes.trim();
+    const cleanTitle = incomeTitle.trim();
+    const cleanKey = idempotencyKey ? idempotencyKey.trim() : null;
+    const hash = cleanKey
+        ? computeFinanceHash({
+            targetType: 'other',
+            incomeCategory,
+            incomeTitle: cleanTitle,
+            method,
+            amount,
+            referenceCode: cleanRef,
+            notes: cleanNotes,
+            paidAt
+        })
+        : null;
+
+    let connection;
+    try {
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+
+        if (cleanKey) {
+            const [existing] = await connection.execute(
+                `SELECT id, receipt_number AS receiptNumber, request_hash AS requestHash
+                 FROM agh_payments WHERE idempotency_key = ? FOR UPDATE`,
+                [cleanKey]
+            );
+            if (existing.length) {
+                if (existing[0].requestHash !== hash) {
+                    await connection.rollback();
+                    return { errorStatus: 409, error: 'This idempotency key was already used for a different other-income entry.' };
+                }
+                await connection.commit();
+                return {
+                    status: 200,
+                    payload: {
+                        id: Number(existing[0].id),
+                        receiptNumber: existing[0].receiptNumber,
+                        duplicate: true
+                    }
+                };
+            }
+        }
+
+        const receiptNumber = createReference('RCPT');
+        const [insert] = await connection.execute(
+            `INSERT INTO agh_payments
+                (receipt_number, booking_id, order_id, payment_type, method, amount, reference_code, notes, recorded_by, paid_at, income_category, income_title, idempotency_key, request_hash)
+             VALUES (?, NULL, NULL, 'payment', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [receiptNumber, method, amount, cleanRef, cleanNotes, req.staffUser.username, paidAt, incomeCategory, cleanTitle, cleanKey, hash]
+        );
+        await recordAuditLog(
+            connection,
+            req.staffUser,
+            'other_income_recorded',
+            'other_income',
+            receiptNumber,
+            `${incomeCategory}: ${cleanTitle} · ${amount} ETB · ${method}`
+        );
+        await createNotification(connection, {
+            recipientScope: 'admin',
+            targetRole: 'manager,accountant',
+            category: 'payment',
+            title: 'Other income recorded',
+            message: `${receiptNumber} · ${incomeCategory}: ${cleanTitle} (${amount} ETB via ${method}).`,
+            referenceType: 'payment',
+            referenceId: receiptNumber,
+            dedupKey: `admin:payment:${receiptNumber}`
+        });
+        await connection.commit();
+        return {
+            status: 201,
+            payload: {
+                id: Number(insert.insertId),
+                receiptNumber,
+                incomeCategory,
+                incomeTitle: cleanTitle,
+                amount,
+                paidAt,
+                duplicate: false
+            }
+        };
+    } catch (error) {
+        if (connection) await connection.rollback();
+        throw error;
+    } finally {
+        if (connection) connection.release();
+    }
+}
+
+app.post('/api/admin/payments', requireRole('manager', 'reception', 'accountant'), async (req, res, next) => {
     const {
         targetType,
-        reference,
+        reference = '',
         paymentType = 'payment',
         method,
         amount,
         referenceCode = '',
         notes = '',
-        paidAt = hotelToday()
+        paidAt = hotelToday(),
+        incomeCategory,
+        incomeTitle,
+        idempotencyKey
     } = req.body || {};
+
+    if (idempotencyKey !== undefined && !stringValue(idempotencyKey, 12, 64)) {
+        return fail(res, 400, 'Provide a valid transaction idempotency key (12 to 64 characters).');
+    }
+
+    if (targetType === 'other') {
+        if (!['manager', 'accountant'].includes(req.staffUser.role)) {
+            return fail(res, 403, 'Only managers or accountants can record other-income transactions.');
+        }
+        if (!otherIncomeCategories.includes(incomeCategory) || !stringValue(incomeTitle, 2, 120) ||
+            paymentType !== 'payment' || !paymentMethods.includes(method) ||
+            !Number.isSafeInteger(amount) || amount < 1 || amount > 100000000 ||
+            typeof referenceCode !== 'string' || referenceCode.length > 80 ||
+            typeof notes !== 'string' || notes.length > 300 || !validDate(paidAt)) {
+            return fail(res, 400, 'Provide a valid other-income category, title, method, amount, and date.');
+        }
+        try {
+            const result = await recordOtherIncomeTransaction(req, {
+                incomeCategory,
+                incomeTitle,
+                method,
+                amount,
+                referenceCode,
+                notes,
+                paidAt,
+                idempotencyKey
+            });
+            if (result.error) return fail(res, result.errorStatus, result.error);
+            return res.status(result.status).json(result.payload);
+        } catch (error) {
+            if (isDuplicateEntryError(error)) return fail(res, 409, 'This transaction has already been recorded.');
+            return next(error);
+        }
+    }
+
     if (!['booking', 'order'].includes(targetType) || !stringValue(reference, 5, 24) ||
         !['payment', 'refund'].includes(paymentType) || !paymentMethods.includes(method) ||
         !Number.isSafeInteger(amount) || amount < 1 || amount > 100000000 ||
@@ -5327,10 +7440,35 @@ app.post('/api/admin/payments', requireRole('manager', 'reception'), async (req,
     }
 
     const normalizedRef = reference.trim().toUpperCase();
+    const cleanRefCode = referenceCode.trim();
+    const cleanIdempotencyKey = idempotencyKey ? idempotencyKey.trim() : null;
+    const requestHash = cleanIdempotencyKey
+        ? computeFinanceHash({ targetType, normalizedRef, paymentType, method, amount, referenceCode: cleanRefCode, notes: notes.trim(), paidAt })
+        : null;
     let connection;
     try {
         connection = await db.getConnection();
         await connection.beginTransaction();
+
+        if (cleanIdempotencyKey) {
+            const [existingIdem] = await connection.execute(
+                `SELECT id, receipt_number AS receiptNumber, request_hash AS requestHash
+                 FROM agh_payments WHERE idempotency_key = ? FOR UPDATE`,
+                [cleanIdempotencyKey]
+            );
+            if (existingIdem.length) {
+                if (existingIdem[0].requestHash !== requestHash) {
+                    await connection.rollback();
+                    return fail(res, 409, 'This idempotency key was already used for a different payment transaction.');
+                }
+                await connection.commit();
+                return res.status(200).json({
+                    id: Number(existingIdem[0].id),
+                    receiptNumber: existingIdem[0].receiptNumber,
+                    duplicate: true
+                });
+            }
+        }
 
         let bookingId = null;
         let orderId = null;
@@ -5351,6 +7489,18 @@ app.post('/api/admin/payments', requireRole('manager', 'reception'), async (req,
                 return fail(res, 409, 'Cannot record a new payment for a cancelled, rejected, or no-show booking.');
             }
             bookingId = booking.id;
+            if (paymentType === 'payment' && cleanRefCode) {
+                const [dupRef] = await connection.execute(
+                    `SELECT id FROM agh_payments
+                     WHERE booking_id = ? AND payment_type = 'payment' AND reference_code = ?
+                     LIMIT 1`,
+                    [bookingId, cleanRefCode]
+                );
+                if (dupRef.length) {
+                    await connection.rollback();
+                    return fail(res, 409, `Reference code ${cleanRefCode} was already recorded for ${normalizedRef}.`);
+                }
+            }
             const [[totals]] = await connection.execute(
                 `SELECT COALESCE(SUM(CASE WHEN payment_type = 'payment' THEN amount ELSE 0 END), 0) AS totalPaid,
                         COALESCE(SUM(CASE WHEN payment_type = 'refund' THEN amount ELSE 0 END), 0) AS totalRefunded
@@ -5399,13 +7549,21 @@ app.post('/api/admin/payments', requireRole('manager', 'reception'), async (req,
         }
 
         const receiptNumber = createReference('RCPT');
-        const [insert] = await connection.execute(
-            `INSERT INTO agh_payments
-                (receipt_number, booking_id, order_id, payment_type, method, amount, reference_code, notes, recorded_by, paid_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            [receiptNumber, bookingId, orderId, paymentType, method, amount,
-                referenceCode.trim(), notes.trim(), req.staffUser.username, paidAt]
-        );
+        const [insert] = cleanIdempotencyKey
+            ? await connection.execute(
+                `INSERT INTO agh_payments
+                    (receipt_number, booking_id, order_id, payment_type, method, amount, reference_code, notes, recorded_by, paid_at, idempotency_key, request_hash)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                [receiptNumber, bookingId, orderId, paymentType, method, amount,
+                    cleanRefCode, notes.trim(), req.staffUser.username, paidAt, cleanIdempotencyKey, requestHash]
+            )
+            : await connection.execute(
+                `INSERT INTO agh_payments
+                    (receipt_number, booking_id, order_id, payment_type, method, amount, reference_code, notes, recorded_by, paid_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                [receiptNumber, bookingId, orderId, paymentType, method, amount,
+                    cleanRefCode, notes.trim(), req.staffUser.username, paidAt]
+            );
         if (bookingId && nextBookingPaymentStatus) {
             await connection.execute(
                 'UPDATE agh_bookings SET payment_status = ? WHERE id = ?',
@@ -5420,6 +7578,31 @@ app.post('/api/admin/payments', requireRole('manager', 'reception'), async (req,
             normalizedRef,
             `${receiptNumber} · ${amount} ETB · ${method}`
         );
+        await createNotification(connection, {
+            recipientScope: 'admin',
+            targetRole: targetType === 'booking' ? 'manager,accountant,reception' : 'manager,accountant,kitchen',
+            category: 'payment',
+            title: paymentType === 'refund' ? 'Payment refund recorded' : 'Payment recorded',
+            message: `${receiptNumber} · ${amount} ETB (${method}) for ${targetType} ${normalizedRef}.`,
+            referenceType: targetType,
+            referenceId: normalizedRef,
+            dedupKey: `admin:payment:${receiptNumber}`
+        });
+        const paymentCustomerId = bookingId
+            ? await resolveBookingCustomerId(connection, bookingId)
+            : await resolveOrderCustomerId(connection, orderId);
+        if (paymentCustomerId) {
+            await createNotification(connection, {
+                recipientScope: 'customer',
+                customerId: paymentCustomerId,
+                category: 'payment',
+                title: paymentType === 'refund' ? 'Refund processed' : 'Payment confirmed',
+                message: `${paymentType === 'refund' ? 'Refund' : 'Payment'} of ${amount} ETB (${receiptNumber}) recorded for ${normalizedRef}.`,
+                referenceType: targetType,
+                referenceId: normalizedRef,
+                dedupKey: `cust:payment:${receiptNumber}`
+            });
+        }
         await connection.commit();
         res.status(201).json({
             id: Number(insert.insertId),
@@ -5428,13 +7611,14 @@ app.post('/api/admin/payments', requireRole('manager', 'reception'), async (req,
         });
     } catch (error) {
         if (connection) await connection.rollback();
+        if (isDuplicateEntryError(error)) return fail(res, 409, 'This payment transaction has already been recorded.');
         next(error);
     } finally {
         if (connection) connection.release();
     }
 });
 
-app.get('/api/admin/expenses', requireRole('manager'), async (req, res, next) => {
+app.get('/api/admin/expenses', requireRole('manager', 'accountant'), async (req, res, next) => {
     try {
         const [rows] = await db.execute(
             `SELECT id, category, title, amount, expense_date AS expenseDate,
@@ -5452,29 +7636,67 @@ app.get('/api/admin/expenses', requireRole('manager'), async (req, res, next) =>
     }
 });
 
-app.post('/api/admin/expenses', requireRole('manager'), async (req, res, next) => {
+app.post('/api/admin/expenses', requireRole('manager', 'accountant'), async (req, res, next) => {
     const {
         category,
         title,
         amount,
         expenseDate = hotelToday(),
-        notes = ''
+        notes = '',
+        idempotencyKey
     } = req.body || {};
     if (!expenseCategories.includes(category) || !stringValue(title, 2, 120) ||
         !Number.isSafeInteger(amount) || amount < 1 || amount > 100000000 ||
-        !validDate(expenseDate) || typeof notes !== 'string' || notes.length > 300) {
+        !validDate(expenseDate) || typeof notes !== 'string' || notes.length > 300 ||
+        (idempotencyKey !== undefined && !stringValue(idempotencyKey, 12, 64))) {
         return fail(res, 400, 'Provide a valid expense category, title, amount, and date.');
     }
+    const cleanKey = idempotencyKey ? idempotencyKey.trim() : null;
+    if (!cleanKey) {
+        try {
+            const [result] = await db.execute(
+                `INSERT INTO agh_expenses (category, title, amount, expense_date, notes, recorded_by)
+                 VALUES (?, ?, ?, ?, ?, ?)`,
+                [category, title.trim(), amount, expenseDate, notes.trim(), req.staffUser.username]
+            );
+            await recordAuditLog(db, req.staffUser, 'expense_recorded', 'expense', result.insertId, `${category}: ${title.trim()} (${amount} ETB)`);
+            return res.status(201).json({ id: Number(result.insertId) });
+        } catch (error) {
+            return next(error);
+        }
+    }
+
+    const requestHash = computeFinanceHash({ category, title: title.trim(), amount, expenseDate, notes: notes.trim() });
+    let connection;
     try {
-        const [result] = await db.execute(
-            `INSERT INTO agh_expenses (category, title, amount, expense_date, notes, recorded_by)
-             VALUES (?, ?, ?, ?, ?, ?)`,
-            [category, title.trim(), amount, expenseDate, notes.trim(), req.staffUser.username]
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+        const [existing] = await connection.execute(
+            'SELECT id, request_hash AS requestHash FROM agh_expenses WHERE idempotency_key = ? FOR UPDATE',
+            [cleanKey]
         );
-        await recordAuditLog(db, req.staffUser, 'expense_recorded', 'expense', result.insertId, `${category}: ${title.trim()} (${amount} ETB)`);
-        res.status(201).json({ id: Number(result.insertId) });
+        if (existing.length) {
+            if (existing[0].requestHash !== requestHash) {
+                await connection.rollback();
+                return fail(res, 409, 'This idempotency key was already used for a different expense.');
+            }
+            await connection.commit();
+            return res.status(200).json({ id: Number(existing[0].id), duplicate: true });
+        }
+        const [insert] = await connection.execute(
+            `INSERT INTO agh_expenses (category, title, amount, expense_date, notes, recorded_by, idempotency_key, request_hash)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            [category, title.trim(), amount, expenseDate, notes.trim(), req.staffUser.username, cleanKey, requestHash]
+        );
+        await recordAuditLog(connection, req.staffUser, 'expense_recorded', 'expense', insert.insertId, `${category}: ${title.trim()} (${amount} ETB)`);
+        await connection.commit();
+        res.status(201).json({ id: Number(insert.insertId), duplicate: false });
     } catch (error) {
+        if (connection) await connection.rollback();
+        if (isDuplicateEntryError(error)) return fail(res, 409, 'This expense has already been recorded.');
         next(error);
+    } finally {
+        if (connection) connection.release();
     }
 });
 
@@ -5493,7 +7715,7 @@ app.delete('/api/admin/expenses/:id', requireRole('manager'), async (req, res, n
     }
 });
 
-app.get('/api/admin/reports/finance', requireRole('manager'), async (req, res, next) => {
+app.get('/api/admin/reports/finance', requireRole('manager', 'accountant'), async (req, res, next) => {
     const today = hotelToday();
     const defaultFrom = `${today.slice(0, 7)}-01`;
     const from = typeof req.query.from === 'string' && req.query.from ? req.query.from : defaultFrom;
@@ -5505,6 +7727,7 @@ app.get('/api/admin/reports/finance', requireRole('manager'), async (req, res, n
         const [[paymentTotals]] = await db.execute(
             `SELECT COALESCE(SUM(CASE WHEN booking_id IS NOT NULL AND payment_type = 'payment' THEN amount ELSE 0 END), 0) AS roomCollected,
                     COALESCE(SUM(CASE WHEN order_id IS NOT NULL AND payment_type = 'payment' THEN amount ELSE 0 END), 0) AS restaurantCollected,
+                    COALESCE(SUM(CASE WHEN booking_id IS NULL AND order_id IS NULL AND payment_type = 'payment' THEN amount ELSE 0 END), 0) AS otherIncomeCollected,
                     COALESCE(SUM(CASE WHEN payment_type = 'refund' THEN amount ELSE 0 END), 0) AS refundsTotal
              FROM agh_payments
              WHERE paid_at BETWEEN ? AND ?`,
@@ -5559,8 +7782,9 @@ app.get('/api/admin/reports/finance', requireRole('manager'), async (req, res, n
 
         const roomCollected = Number(paymentTotals.roomCollected);
         const restaurantCollected = Number(paymentTotals.restaurantCollected);
+        const otherIncomeCollected = Number(paymentTotals.otherIncomeCollected || 0);
         const refundsTotal = Number(paymentTotals.refundsTotal);
-        const netCollectedRevenue = roomCollected + restaurantCollected - refundsTotal;
+        const netCollectedRevenue = roomCollected + restaurantCollected + otherIncomeCollected - refundsTotal;
         const expensesByCategory = expenseByCategory.map(row => ({
             category: row.category,
             total: Number(row.total)
@@ -5577,6 +7801,7 @@ app.get('/api/admin/reports/finance', requireRole('manager'), async (req, res, n
             to,
             roomCollected,
             restaurantCollected,
+            otherIncomeCollected,
             refundsTotal,
             netCollectedRevenue,
             bookedRoomValue: Number(billedBookings.bookedRoomValue),
@@ -5641,6 +7866,1754 @@ app.get('/api/admin/audit-logs', requireRole('manager'), async (req, res, next) 
     }
 });
 
+app.get('/api/admin/rooms/availability-calendar', requireRole('manager', 'reception'), async (req, res, next) => {
+    const today = hotelToday();
+    const from = typeof req.query.from === 'string' && req.query.from.trim() ? req.query.from.trim() : today;
+    const to = typeof req.query.to === 'string' && req.query.to.trim()
+        ? req.query.to.trim()
+        : addDaysToIsoDate(from, 13);
+    const roomTypeFilter = typeof req.query.roomType === 'string' ? req.query.roomType.trim() : '';
+
+    if (!validDate(from) || !validDate(to) || to < from) {
+        return fail(res, 400, 'Choose a valid calendar date range.');
+    }
+    const dayCount = stayLength(from, to) + 1;
+    if (dayCount < 1 || dayCount > 31) {
+        return fail(res, 400, 'Availability calendar supports up to 31 days at a time.');
+    }
+    if (roomTypeFilter && !roomTypes.includes(roomTypeFilter)) {
+        return fail(res, 400, 'Choose a valid room type filter.');
+    }
+
+    const dates = [];
+    for (let current = from; current <= to; current = addDaysToIsoDate(current, 1)) {
+        dates.push(current);
+    }
+
+    try {
+        const capacityWhere = roomTypeFilter ? 'WHERE rt.room_type = ?' : '';
+        const capacityParams = roomTypeFilter ? [roomTypeFilter] : [];
+        const [capacityRows] = await db.execute(
+            `SELECT rt.room_type AS roomType,
+                    rt.nightly_rate AS nightlyRate,
+                    rt.is_active AS typeActive,
+                    r.floor,
+                    COALESCE(SUM(CASE WHEN r.is_active = TRUE AND r.housekeeping_status IN ('clean', 'dirty', 'cleaning', 'inspecting') THEN 1 ELSE 0 END), 0) AS operationalPhysicalUnits,
+                    COALESCE(SUM(CASE WHEN r.id IS NOT NULL AND (r.is_active = FALSE OR r.housekeeping_status IN ('maintenance', 'out_of_service')) THEN 1 ELSE 0 END), 0) AS excludedUnits,
+                    MAX(i.total_units) AS configuredUnits
+             FROM agh_room_types rt
+             LEFT JOIN agh_rooms r ON r.room_type = rt.room_type
+             LEFT JOIN agh_room_inventory i ON i.room_type = r.room_type AND i.floor = r.floor
+             ${capacityWhere}
+             GROUP BY rt.room_type, rt.nightly_rate, rt.is_active, r.floor
+             ORDER BY rt.room_type ASC, r.floor ASC`,
+            capacityParams
+        );
+
+        const bookingsParams = roomTypeFilter ? [to, from, roomTypeFilter] : [to, from];
+        const [bookingRows] = await db.execute(
+            `SELECT room_type AS roomType,
+                    assigned_floor AS floor,
+                    check_in AS checkIn,
+                    check_out AS checkOut,
+                    room_count AS roomCount
+             FROM agh_bookings
+             WHERE status IN ('pending', 'confirmed', 'checked_in')
+               AND check_in <= ?
+               AND check_out > ?${roomTypeFilter ? ' AND room_type = ?' : ''}`,
+            bookingsParams
+        );
+
+        const roomTypeMap = new Map();
+        capacityRows.forEach(row => {
+            if (!roomTypeMap.has(row.roomType)) {
+                roomTypeMap.set(row.roomType, {
+                    roomType: row.roomType,
+                    nightlyRate: Number(row.nightlyRate || 0),
+                    active: Boolean(row.typeActive),
+                    maintenanceOrInactiveUnits: 0,
+                    floors: new Map()
+                });
+            }
+            const entry = roomTypeMap.get(row.roomType);
+            entry.maintenanceOrInactiveUnits += Number(row.excludedUnits || 0);
+            if (row.floor) {
+                const physicalOperational = Number(row.operationalPhysicalUnits || 0);
+                const configured = row.configuredUnits === null || row.configuredUnits === undefined
+                    ? physicalOperational
+                    : Number(row.configuredUnits);
+                const floorTotal = entry.active ? Math.max(0, Math.min(physicalOperational, configured)) : 0;
+                entry.floors.set(row.floor, floorTotal);
+            }
+        });
+
+        const calendarRoomTypes = Array.from(roomTypeMap.values()).map(entry => {
+            const typeBookings = bookingRows.filter(b => b.roomType === entry.roomType);
+            const totalUnits = Array.from(entry.floors.values()).reduce((sum, count) => sum + count, 0);
+            const days = dates.map(date => {
+                const bookedByFloor = new Map();
+                let bookedUnits = 0;
+                typeBookings.forEach(booking => {
+                    if (booking.checkIn <= date && booking.checkOut > date) {
+                        const units = Number(booking.roomCount || 0);
+                        bookedUnits += units;
+                        const floorName = booking.floor || 'Unassigned';
+                        bookedByFloor.set(floorName, (bookedByFloor.get(floorName) || 0) + units);
+                    }
+                });
+                let availableUnits = 0;
+                const floorDetails = [];
+                entry.floors.forEach((floorTotal, floorName) => {
+                    const floorBooked = bookedByFloor.get(floorName) || 0;
+                    const floorAvailable = Math.max(0, floorTotal - floorBooked);
+                    availableUnits += floorAvailable;
+                    floorDetails.push({
+                        floor: floorName,
+                        totalUnits: floorTotal,
+                        bookedUnits: floorBooked,
+                        availableUnits: floorAvailable
+                    });
+                });
+                return {
+                    date,
+                    totalUnits,
+                    bookedUnits,
+                    availableUnits,
+                    floors: floorDetails
+                };
+            });
+            return {
+                roomType: entry.roomType,
+                nightlyRate: entry.nightlyRate,
+                active: entry.active,
+                totalUnits,
+                maintenanceOrInactiveUnits: entry.maintenanceOrInactiveUnits,
+                days
+            };
+        });
+
+        res.json({ from, to, dates, roomTypes: calendarRoomTypes });
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.get('/api/admin/customers', requireRole('manager', 'reception'), async (req, res, next) => {
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    const status = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+
+    if (search.length > 120) {
+        return fail(res, 400, 'Customer search query is too long.');
+    }
+    if (status && !['active', 'inactive'].includes(status)) {
+        return fail(res, 400, 'Choose a valid customer status filter.');
+    }
+
+    const whereClauses = [];
+    const params = [];
+    if (search) {
+        const pattern = `%${escapeLikePattern(search.toLowerCase())}%`;
+        whereClauses.push(
+            "(LOWER(c.full_name) LIKE ? ESCAPE '!' OR LOWER(c.email) LIKE ? ESCAPE '!' OR LOWER(c.phone) LIKE ? ESCAPE '!')"
+        );
+        params.push(pattern, pattern, pattern);
+    }
+    if (status === 'active') {
+        whereClauses.push('c.is_active = TRUE');
+    } else if (status === 'inactive') {
+        whereClauses.push('c.is_active = FALSE');
+    }
+    const whereSql = whereClauses.length ? ` WHERE ${whereClauses.join(' AND ')}` : '';
+
+    try {
+        const [rows] = await db.execute(
+            `SELECT c.id, c.full_name AS fullName, c.email, c.phone, c.is_active AS active,
+                    DATE_FORMAT(c.created_at, '%Y-%m-%d %H:%i:%s') AS createdAt,
+                    DATE_FORMAT(c.updated_at, '%Y-%m-%d %H:%i:%s') AS updatedAt,
+                    (SELECT COUNT(*)
+                     FROM agh_bookings b
+                     WHERE EXISTS (
+                         SELECT 1 FROM agh_customer_bookings cb
+                         WHERE cb.booking_id = b.id AND cb.customer_id = c.id
+                     ) OR (
+                         LOWER(b.email) = LOWER(c.email)
+                         AND NOT EXISTS (SELECT 1 FROM agh_customer_bookings any_cb WHERE any_cb.booking_id = b.id)
+                     )) AS bookingCount,
+                    (SELECT COUNT(*) FROM agh_customer_orders co WHERE co.customer_id = c.id) AS orderCount,
+                    (SELECT COUNT(*) FROM agh_reviews r WHERE r.customer_id = c.id) AS reviewCount
+             FROM agh_customers c${whereSql}
+             ORDER BY c.created_at DESC, c.id DESC
+             LIMIT 200`,
+            params
+        );
+        res.json(rows.map(row => ({
+            id: Number(row.id),
+            fullName: row.fullName,
+            email: row.email,
+            phone: row.phone,
+            active: Boolean(row.active),
+            createdAt: row.createdAt,
+            updatedAt: row.updatedAt,
+            bookingCount: Number(row.bookingCount || 0),
+            orderCount: Number(row.orderCount || 0),
+            reviewCount: Number(row.reviewCount || 0)
+        })));
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.get('/api/admin/customers/:id', requireRole('manager', 'reception'), async (req, res, next) => {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id < 1) {
+        return fail(res, 400, 'Provide a valid customer account ID.');
+    }
+    try {
+        const [customers] = await db.execute(
+            `SELECT id, full_name AS fullName, email, phone, is_active AS active,
+                    DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS createdAt,
+                    DATE_FORMAT(updated_at, '%Y-%m-%d %H:%i:%s') AS updatedAt
+             FROM agh_customers WHERE id = ? LIMIT 1`,
+            [id]
+        );
+        const customer = customers[0];
+        if (!customer) {
+            return fail(res, 404, 'Customer account not found.');
+        }
+
+        const [bookings] = await db.execute(
+            `SELECT b.id, b.booking_reference AS bookingReference, b.room_type AS roomType,
+                    b.assigned_floor AS floor, b.guests, b.room_count AS roomCount,
+                    b.check_in AS checkIn, b.check_out AS checkOut, b.nights,
+                    b.total_price AS totalPrice, b.payment_status AS paymentStatus, b.status,
+                    DATE_FORMAT(b.created_at, '%Y-%m-%d %H:%i:%s') AS createdAt
+             FROM agh_bookings b
+             LEFT JOIN agh_customer_bookings cb
+               ON cb.booking_id = b.id AND cb.customer_id = ?
+             WHERE cb.customer_id IS NOT NULL
+                OR (LOWER(b.email) = ? AND NOT EXISTS (
+                    SELECT 1 FROM agh_customer_bookings any_cb WHERE any_cb.booking_id = b.id
+                ))
+             ORDER BY b.created_at DESC, b.id DESC
+             LIMIT 100`,
+            [id, String(customer.email).toLowerCase()]
+        );
+
+        const [orders] = await db.execute(
+            `SELECT o.id, o.order_number AS orderNumber, o.service_type AS serviceType,
+                    o.room_number AS roomNumber, o.table_number AS tableNumber,
+                    o.total_price AS totalPrice, o.status,
+                    DATE_FORMAT(o.created_at, '%Y-%m-%d %H:%i:%s') AS createdAt
+             FROM agh_restaurant_orders o
+             JOIN agh_customer_orders co ON co.order_id = o.id
+             WHERE co.customer_id = ?
+             ORDER BY o.created_at DESC, o.id DESC
+             LIMIT 100`,
+            [id]
+        );
+
+        const [reviews] = await db.execute(
+            `SELECT id, rating, cleanliness_rating AS cleanlinessRating,
+                    service_rating AS serviceRating, food_rating AS foodRating,
+                    review_text AS reviewText, status, admin_response AS adminResponse,
+                    DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS createdAt
+             FROM agh_reviews
+             WHERE customer_id = ?
+             ORDER BY created_at DESC, id DESC
+             LIMIT 50`,
+            [id]
+        );
+
+        const normalizedBookings = bookings.map(row => ({
+            ...row,
+            id: Number(row.id),
+            guests: Number(row.guests),
+            roomCount: Number(row.roomCount),
+            nights: Number(row.nights),
+            totalPrice: Number(row.totalPrice)
+        }));
+        const normalizedOrders = orders.map(row => ({
+            ...row,
+            id: Number(row.id),
+            totalPrice: Number(row.totalPrice)
+        }));
+        const normalizedReviews = reviews.map(row => ({
+            ...row,
+            id: Number(row.id),
+            rating: Number(row.rating),
+            cleanlinessRating: Number(row.cleanlinessRating),
+            serviceRating: Number(row.serviceRating),
+            foodRating: Number(row.foodRating)
+        }));
+
+        const totalBookedValue = normalizedBookings
+            .filter(row => !['cancelled', 'rejected'].includes(row.status))
+            .reduce((sum, row) => sum + row.totalPrice, 0);
+
+        res.json({
+            customer: {
+                id: Number(customer.id),
+                fullName: customer.fullName,
+                email: customer.email,
+                phone: customer.phone,
+                active: Boolean(customer.active),
+                createdAt: customer.createdAt,
+                updatedAt: customer.updatedAt
+            },
+            summary: {
+                bookingCount: normalizedBookings.length,
+                orderCount: normalizedOrders.length,
+                reviewCount: normalizedReviews.length,
+                totalBookedValue
+            },
+            bookings: normalizedBookings,
+            orders: normalizedOrders,
+            reviews: normalizedReviews
+        });
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.patch('/api/admin/customers/:id', requireRole('manager', 'reception'), async (req, res, next) => {
+    const id = Number(req.params.id);
+    const { active } = req.body || {};
+    if (!Number.isSafeInteger(id) || id < 1 || typeof active !== 'boolean') {
+        return fail(res, 400, 'Provide a valid customer ID and active status.');
+    }
+
+    let connection;
+    try {
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+        const [rows] = await connection.execute(
+            'SELECT id, email, is_active AS active FROM agh_customers WHERE id = ? FOR UPDATE',
+            [id]
+        );
+        const existing = rows[0];
+        if (!existing) {
+            await connection.rollback();
+            return fail(res, 404, 'Customer account not found.');
+        }
+
+        await connection.execute(
+            'UPDATE agh_customers SET is_active = ? WHERE id = ?',
+            [active, id]
+        );
+        await recordAuditLog(
+            connection,
+            req.staffUser,
+            active ? 'customer_reactivate' : 'customer_deactivate',
+            'customer',
+            id,
+            `${existing.email} -> ${active ? 'active' : 'inactive'}`
+        );
+        await connection.commit();
+
+        if (!active) {
+            for (const [token, session] of customerSessions.entries()) {
+                if (session.customer && Number(session.customer.id) === id) {
+                    customerSessions.delete(token);
+                }
+            }
+        }
+        res.json({ saved: true, id, active });
+    } catch (error) {
+        if (connection) await connection.rollback();
+        next(error);
+    } finally {
+        if (connection) connection.release();
+    }
+});
+
+app.get('/api/admin/operations/dashboard', requireRole('manager', 'reception', 'housekeeping', 'maintenance'), async (req, res, next) => {
+    const today = hotelToday();
+    const canViewGuestsAndFinance = ['manager', 'reception'].includes(req.staffUser.role);
+    try {
+        const [rooms] = await db.execute(
+            `SELECT r.id, r.room_number AS roomNumber, r.room_type AS roomType, r.floor,
+                    r.housekeeping_status AS housekeepingStatus, r.is_active AS active,
+                    r.assigned_to AS assignedTo, r.notes,
+                    DATE_FORMAT(r.updated_at, '%Y-%m-%d %H:%i:%s') AS updatedAt,
+                    (SELECT b.id FROM agh_booking_room_assignments a
+                     JOIN agh_bookings b ON b.id = a.booking_id
+                     WHERE a.room_id = r.id AND b.status = 'checked_in' LIMIT 1) AS occupiedBookingId,
+                    (SELECT b.booking_reference FROM agh_booking_room_assignments a
+                     JOIN agh_bookings b ON b.id = a.booking_id
+                     WHERE a.room_id = r.id AND b.status = 'checked_in' LIMIT 1) AS occupiedByReference,
+                    (SELECT b.customer_name FROM agh_booking_room_assignments a
+                     JOIN agh_bookings b ON b.id = a.booking_id
+                     WHERE a.room_id = r.id AND b.status = 'checked_in' LIMIT 1) AS occupiedByGuest,
+                    (SELECT b.booking_reference FROM agh_booking_room_assignments a
+                     JOIN agh_bookings b ON b.id = a.booking_id
+                     WHERE a.room_id = r.id AND b.status = 'confirmed'
+                       AND b.check_in <= ? AND b.check_out > ?
+                     ORDER BY b.check_in ASC LIMIT 1) AS reservedByReference,
+                    (SELECT b.customer_name FROM agh_booking_room_assignments a
+                     JOIN agh_bookings b ON b.id = a.booking_id
+                     WHERE a.room_id = r.id AND b.status = 'confirmed'
+                       AND b.check_in <= ? AND b.check_out > ?
+                     ORDER BY b.check_in ASC LIMIT 1) AS reservedByGuest,
+                    (SELECT COUNT(*) FROM agh_maintenance_tickets mt
+                     WHERE mt.room_id = r.id AND mt.status IN ('open', 'assigned', 'in_progress', 'awaiting_parts')) AS openMaintenanceCount,
+                    (SELECT hk.status FROM agh_housekeeping_tasks hk
+                     WHERE hk.room_id = r.id AND hk.status IN ('pending', 'in_progress', 'awaiting_inspection')
+                     ORDER BY hk.id DESC LIMIT 1) AS activeHousekeepingTaskStatus
+             FROM agh_rooms r
+             ORDER BY r.floor ASC, r.room_number ASC`,
+            [today, today, today, today]
+        );
+
+        const [[bookingCounts]] = await db.execute(
+            `SELECT COALESCE(SUM(status IN ('pending', 'confirmed') AND check_in = ?), 0) AS expectedArrivalsToday,
+                    COALESCE(SUM(status = 'checked_in' AND check_out = ?), 0) AS expectedDeparturesToday,
+                    COALESCE(SUM(status = 'checked_in'), 0) AS checkedInGuestsCount
+             FROM agh_bookings`,
+            [today, today]
+        );
+        const [[taskCounts]] = await db.execute(
+            `SELECT COALESCE(SUM(status IN ('pending', 'in_progress', 'awaiting_inspection')), 0) AS pendingHousekeepingTasks
+             FROM agh_housekeeping_tasks`
+        );
+        const [[mntCounts]] = await db.execute(
+            `SELECT COALESCE(SUM(status IN ('open', 'assigned', 'in_progress', 'awaiting_parts')), 0) AS openMaintenanceRequests
+             FROM agh_maintenance_tickets`
+        );
+
+        const roomBoard = rooms.map(row => {
+            const operationalStatus = deriveRoomOperationalStatus(
+                row,
+                row.occupiedByReference,
+                row.reservedByReference
+            );
+            return {
+                id: Number(row.id),
+                roomNumber: row.roomNumber,
+                roomType: row.roomType,
+                floor: row.floor,
+                active: Boolean(row.active),
+                housekeepingStatus: row.housekeepingStatus,
+                operationalStatus,
+                assignedTo: row.assignedTo || '',
+                notes: row.notes || '',
+                updatedAt: row.updatedAt,
+                occupiedBookingId: row.occupiedBookingId ? Number(row.occupiedBookingId) : null,
+                occupiedByReference: canViewGuestsAndFinance ? (row.occupiedByReference || null) : (row.occupiedByReference ? 'Occupied' : null),
+                occupiedByGuest: canViewGuestsAndFinance ? (row.occupiedByGuest || null) : null,
+                reservedByReference: canViewGuestsAndFinance ? (row.reservedByReference || null) : (row.reservedByReference ? 'Reserved' : null),
+                reservedByGuest: canViewGuestsAndFinance ? (row.reservedByGuest || null) : null,
+                openMaintenanceCount: Number(row.openMaintenanceCount || 0),
+                activeHousekeepingTaskStatus: row.activeHousekeepingTaskStatus || null
+            };
+        });
+
+        const kpis = {
+            totalRooms: roomBoard.length,
+            availableRooms: roomBoard.filter(r => r.operationalStatus === 'available').length,
+            occupiedRooms: roomBoard.filter(r => r.operationalStatus === 'occupied').length,
+            reservedRooms: roomBoard.filter(r => r.operationalStatus === 'reserved').length,
+            cleaningRooms: roomBoard.filter(r => r.operationalStatus === 'cleaning').length,
+            maintenanceRooms: roomBoard.filter(r => r.operationalStatus === 'maintenance').length,
+            outOfServiceRooms: roomBoard.filter(r => r.operationalStatus === 'out_of_service').length,
+            expectedArrivalsToday: Number(bookingCounts.expectedArrivalsToday || 0),
+            expectedDeparturesToday: Number(bookingCounts.expectedDeparturesToday || 0),
+            checkedInGuestsCount: Number(bookingCounts.checkedInGuestsCount || 0),
+            pendingHousekeepingTasks: Number(taskCounts.pendingHousekeepingTasks || 0),
+            openMaintenanceRequests: Number(mntCounts.openMaintenanceRequests || 0)
+        };
+
+        let arrivals = [];
+        let inHouse = [];
+        if (canViewGuestsAndFinance) {
+            const [arrivalRows] = await db.execute(
+                `SELECT b.id, b.booking_reference AS bookingReference, b.customer_name AS customerName,
+                        b.phone, b.email, b.room_type AS roomType, b.assigned_floor AS floor,
+                        b.guests, b.room_count AS roomCount, b.check_in AS checkIn, b.check_out AS checkOut,
+                        b.nights, b.total_price AS totalPrice, b.payment_status AS paymentStatus, b.status
+                 FROM agh_bookings b
+                 WHERE b.status IN ('pending', 'confirmed')
+                   AND b.check_in <= ? AND b.check_out > ?
+                 ORDER BY (b.check_in = ?) DESC, b.check_in ASC, b.created_at DESC
+                 LIMIT 100`,
+                [today, today, today]
+            );
+
+            const [inHouseRows] = await db.execute(
+                `SELECT b.id, b.booking_reference AS bookingReference, b.customer_name AS customerName,
+                        b.phone, b.email, b.room_type AS roomType, b.assigned_floor AS floor,
+                        b.guests, b.room_count AS roomCount, b.check_in AS checkIn, b.check_out AS checkOut,
+                        b.nights, b.total_price AS totalPrice, b.payment_status AS paymentStatus, b.status,
+                        DATE_FORMAT(b.checked_in_at, '%Y-%m-%d %H:%i:%s') AS checkedInAt,
+                        b.checked_in_by AS checkedInBy,
+                        COALESCE((SELECT SUM(CASE WHEN p.payment_type = 'payment' THEN p.amount WHEN p.payment_type = 'refund' THEN -p.amount ELSE 0 END)
+                                  FROM agh_payments p WHERE p.booking_id = b.id), 0) AS netPaid,
+                        COALESCE((SELECT SUM(o.total_price)
+                                  FROM agh_restaurant_orders o
+                                  WHERE o.booking_id = b.id AND o.status <> 'cancelled'), 0) AS linkedOrderTotal
+                 FROM agh_bookings b
+                 WHERE b.status = 'checked_in'
+                 ORDER BY (b.check_out = ?) DESC, b.check_out ASC, b.id DESC
+                 LIMIT 100`,
+                [today]
+            );
+
+            const allBookingIds = [...arrivalRows, ...inHouseRows].map(r => Number(r.id));
+            const assignedByBooking = new Map();
+            if (allBookingIds.length) {
+                const ph = allBookingIds.map(() => '?').join(',');
+                const [assignRows] = await db.execute(
+                    `SELECT booking_id AS bookingId, room_number AS roomNumber
+                     FROM agh_booking_room_assignments
+                     WHERE booking_id IN (${ph})
+                     ORDER BY room_number ASC`,
+                    allBookingIds
+                );
+                assignRows.forEach(a => {
+                    const key = Number(a.bookingId);
+                    if (!assignedByBooking.has(key)) assignedByBooking.set(key, []);
+                    assignedByBooking.get(key).push(a.roomNumber);
+                });
+            }
+
+            arrivals = arrivalRows.map(row => ({
+                ...row,
+                id: Number(row.id),
+                guests: Number(row.guests),
+                roomCount: Number(row.roomCount),
+                nights: Number(row.nights),
+                totalPrice: Number(row.totalPrice),
+                isExpectedToday: row.checkIn === today,
+                assignedRooms: assignedByBooking.get(Number(row.id)) || []
+            }));
+
+            inHouse = inHouseRows.map(row => {
+                const totalPrice = Number(row.totalPrice);
+                const netPaid = Math.max(0, Number(row.netPaid || 0));
+                const balanceDue = Math.max(0, totalPrice - netPaid);
+                const linkedOrderTotal = Number(row.linkedOrderTotal || 0);
+                return {
+                    id: Number(row.id),
+                    bookingReference: row.bookingReference,
+                    customerName: row.customerName,
+                    phone: row.phone,
+                    email: row.email,
+                    roomType: row.roomType,
+                    floor: row.floor,
+                    guests: Number(row.guests),
+                    roomCount: Number(row.roomCount),
+                    checkIn: row.checkIn,
+                    checkOut: row.checkOut,
+                    nights: Number(row.nights),
+                    totalPrice,
+                    netPaid,
+                    balanceDue,
+                    linkedOrderTotal,
+                    paymentStatus: row.paymentStatus,
+                    status: row.status,
+                    checkedInAt: row.checkedInAt || null,
+                    checkedInBy: row.checkedInBy || null,
+                    isExpectedDepartureToday: row.checkOut === today,
+                    assignedRooms: assignedByBooking.get(Number(row.id)) || []
+                };
+            });
+        }
+
+        res.json({ today, kpis, rooms: roomBoard, arrivals, inHouse });
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.get('/api/admin/operations/room-status-history', requireRole('manager', 'reception', 'housekeeping', 'maintenance'), async (req, res, next) => {
+    const roomIdParam = req.query.roomId ? Number(req.query.roomId) : null;
+    const sourceModule = typeof req.query.sourceModule === 'string' ? req.query.sourceModule.trim() : '';
+    if (req.query.roomId !== undefined && (!Number.isSafeInteger(roomIdParam) || roomIdParam < 1)) {
+        return fail(res, 400, 'Choose a valid room ID.');
+    }
+    if (sourceModule.length > 40) {
+        return fail(res, 400, 'Choose a valid source module filter.');
+    }
+    try {
+        const conditions = [];
+        const params = [];
+        if (roomIdParam) {
+            conditions.push('h.room_id = ?');
+            params.push(roomIdParam);
+        }
+        if (sourceModule) {
+            conditions.push('h.source_module = ?');
+            params.push(sourceModule);
+        }
+        const whereSql = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+        const [rows] = await db.execute(
+            `SELECT h.id, h.room_id AS roomId, h.booking_id AS bookingId,
+                    h.source_module AS sourceModule,
+                    h.previous_operational_status AS previousOperationalStatus,
+                    h.next_operational_status AS nextOperationalStatus,
+                    h.previous_housekeeping_status AS previousHousekeepingStatus,
+                    h.next_housekeeping_status AS nextHousekeepingStatus,
+                    h.changed_by AS changedBy, h.notes,
+                    DATE_FORMAT(h.created_at, '%Y-%m-%d %H:%i:%s') AS createdAt,
+                    r.room_number AS roomNumber, r.room_type AS roomType, r.floor
+             FROM agh_room_status_history h
+             JOIN agh_rooms r ON r.id = h.room_id
+             ${whereSql}
+             ORDER BY h.id DESC
+             LIMIT 150`,
+            params
+        );
+        res.json(rows.map(row => ({
+            ...row,
+            id: Number(row.id),
+            roomId: Number(row.roomId),
+            bookingId: row.bookingId ? Number(row.bookingId) : null
+        })));
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.patch('/api/admin/operations/rooms/:id/status', requireRole('manager', 'reception', 'housekeeping', 'maintenance'), async (req, res, next) => {
+    const id = Number(req.params.id);
+    const { housekeepingStatus, active, notes = '' } = req.body || {};
+    if (!Number.isSafeInteger(id) || id < 1 ||
+        (housekeepingStatus !== undefined && !housekeepingStatuses.includes(housekeepingStatus)) ||
+        (active !== undefined && typeof active !== 'boolean') ||
+        typeof notes !== 'string' || notes.length > 500) {
+        return fail(res, 400, 'Provide valid room operational status details.');
+    }
+    const role = req.staffUser.role;
+    if (role === 'reception' && (active === false || ['maintenance', 'out_of_service'].includes(housekeepingStatus))) {
+        return fail(res, 403, 'Reception cannot take a room offline or into maintenance.');
+    }
+    if (role === 'maintenance' && housekeepingStatus !== undefined && !['maintenance', 'out_of_service', 'dirty'].includes(housekeepingStatus)) {
+        return fail(res, 403, 'Maintenance staff may only mark rooms for maintenance, out of service, or dirty for post-repair cleaning.');
+    }
+
+    let connection;
+    try {
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+        const [rows] = await connection.execute(
+            `SELECT id, room_number AS roomNumber, room_type AS roomType,
+                    housekeeping_status AS housekeepingStatus, is_active AS active, notes
+             FROM agh_rooms WHERE id = ? FOR UPDATE`,
+            [id]
+        );
+        const room = rows[0];
+        if (!room) {
+            await connection.rollback();
+            return fail(res, 404, 'Room not found.');
+        }
+
+        const nextHkStatus = housekeepingStatus !== undefined ? housekeepingStatus : room.housekeepingStatus;
+        const nextActive = active !== undefined ? active : Boolean(room.active);
+
+        if (!nextActive || ['maintenance', 'out_of_service'].includes(nextHkStatus)) {
+            const [occupied] = await connection.execute(
+                `SELECT b.booking_reference AS bookingReference
+                 FROM agh_booking_room_assignments a
+                 JOIN agh_bookings b ON b.id = a.booking_id
+                 WHERE a.room_id = ? AND b.status = 'checked_in'
+                 LIMIT 1`,
+                [id]
+            );
+            if (occupied.length) {
+                await connection.rollback();
+                return fail(res, 409, `Room ${room.roomNumber} is currently occupied by ${occupied[0].bookingReference}.`);
+            }
+        }
+        if (room.housekeepingStatus === 'maintenance' && nextHkStatus !== 'maintenance') {
+            const [blockingTickets] = await connection.execute(
+                `SELECT ticket_number AS ticketNumber
+                 FROM agh_maintenance_tickets
+                 WHERE room_id = ? AND takes_room_offline = TRUE
+                   AND status IN ('open', 'assigned', 'in_progress', 'awaiting_parts')
+                 LIMIT 1`,
+                [id]
+            );
+            if (blockingTickets.length) {
+                await connection.rollback();
+                return fail(res, 409, `Resolve active maintenance ticket ${blockingTickets[0].ticketNumber} first.`);
+            }
+        }
+
+        const nextNotes = notes.trim() || room.notes;
+        await connection.execute(
+            'UPDATE agh_rooms SET housekeeping_status = ?, is_active = ?, notes = ? WHERE id = ?',
+            [nextHkStatus, nextActive ? 1 : 0, nextNotes, id]
+        );
+        const conflict = await syncRoomInventoryForType(connection, room.roomType);
+        if (conflict) {
+            await connection.rollback();
+            return fail(res, 409, conflict);
+        }
+
+        const prevOp = deriveRoomOperationalStatus(room, null, null);
+        const nextOp = deriveRoomOperationalStatus({ active: nextActive, housekeepingStatus: nextHkStatus }, null, null);
+        if (nextHkStatus !== room.housekeepingStatus) {
+            await recordHousekeepingLog(connection, {
+                roomId: id,
+                previousStatus: room.housekeepingStatus,
+                nextStatus: nextHkStatus,
+                changedBy: req.staffUser.username,
+                notes: notes.trim() || `Operational room board updated to ${nextHkStatus}`
+            });
+        }
+        await recordRoomStatusHistory(connection, {
+            roomId: id,
+            sourceModule: 'operations_board',
+            previousOperationalStatus: prevOp,
+            nextOperationalStatus: nextOp,
+            previousHousekeepingStatus: room.housekeepingStatus,
+            nextHousekeepingStatus: nextHkStatus,
+            changedBy: req.staffUser.username,
+            notes: notes.trim() || `Room status set to ${nextOp}`
+        });
+        await recordAuditLog(connection, req.staffUser, 'room_operational_status_updated', 'room', room.roomNumber, `${prevOp} -> ${nextOp}`);
+        await connection.commit();
+        res.json({ saved: true, housekeepingStatus: nextHkStatus, active: nextActive, operationalStatus: nextOp });
+    } catch (error) {
+        if (connection) await connection.rollback();
+        next(error);
+    } finally {
+        if (connection) connection.release();
+    }
+});
+
+app.post('/api/admin/operations/check-in/:reference', requireRole('manager', 'reception'), async (req, res, next) => {
+    const reference = String(req.params.reference || '').trim().toUpperCase();
+    const { roomNumbers, notes = '' } = req.body || {};
+    if (!stringValue(reference, 5, 24) || typeof notes !== 'string' || notes.length > 500) {
+        return fail(res, 400, 'Provide a valid booking reference and check-in notes.');
+    }
+
+    let normalizedRooms;
+    if (roomNumbers !== undefined) {
+        if (!Array.isArray(roomNumbers) || roomNumbers.some(value => !validRoomNumber(value))) {
+            return fail(res, 400, 'Provide valid room numbers.');
+        }
+        normalizedRooms = roomNumbers.map(value => value.trim().toUpperCase());
+        if (new Set(normalizedRooms).size !== normalizedRooms.length) {
+            return fail(res, 400, 'Duplicate room numbers cannot be assigned to the same booking.');
+        }
+    }
+
+    let connection;
+    try {
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+        const [rows] = await connection.execute(
+            `SELECT id, booking_reference AS bookingReference, room_type AS roomType, assigned_floor AS floor,
+                    room_count AS roomCount, status, payment_status AS paymentStatus,
+                    check_in AS checkIn, check_out AS checkOut
+             FROM agh_bookings WHERE booking_reference = ? FOR UPDATE`,
+            [reference]
+        );
+        const booking = rows[0];
+        if (!booking) {
+            await connection.rollback();
+            return fail(res, 404, 'Booking not found.');
+        }
+        if (booking.status === 'checked_in') {
+            await connection.rollback();
+            return fail(res, 409, 'Guest is already checked in for this reservation.');
+        }
+        if (booking.status !== 'confirmed') {
+            await connection.rollback();
+            return fail(res, 409, `Cannot check in a booking with status '${booking.status}'. Confirm the booking first.`);
+        }
+        const today = hotelToday();
+        if (booking.checkIn > today || booking.checkOut <= today) {
+            await connection.rollback();
+            return fail(res, 409, 'Check-in is only permitted during the reserved stay dates.');
+        }
+
+        const [existingAssignments] = await connection.execute(
+            'SELECT room_id AS roomId, room_number AS roomNumber FROM agh_booking_room_assignments WHERE booking_id = ?',
+            [booking.id]
+        );
+        let activeRoomIds = existingAssignments.map(row => Number(row.roomId));
+        let assignedRoomNumbers = existingAssignments.map(row => row.roomNumber);
+
+        if (normalizedRooms !== undefined) {
+            const assignResult = await assignRoomsToBooking(connection, booking, normalizedRooms);
+            if (assignResult.error) {
+                await connection.rollback();
+                return fail(res, assignResult.errorStatus, assignResult.error);
+            }
+            activeRoomIds = assignResult.roomIds;
+            assignedRoomNumbers = normalizedRooms;
+        }
+
+        if (activeRoomIds.length === 0) {
+            const [[roomUnitCount]] = await connection.execute(
+                'SELECT COUNT(*) AS unitCount FROM agh_rooms WHERE room_type = ? AND is_active = TRUE',
+                [booking.roomType]
+            );
+            if (Number(roomUnitCount.unitCount) > 0) {
+                await connection.rollback();
+                return fail(res, 409, 'Assign specific clean room number(s) before completing check-in.');
+            }
+        } else {
+            const ph = activeRoomIds.map(() => '?').join(',');
+            const [assignedRooms] = await connection.execute(
+                `SELECT id, room_number AS roomNumber, housekeeping_status AS housekeepingStatus, is_active AS active
+                 FROM agh_rooms WHERE id IN (${ph}) FOR UPDATE`,
+                activeRoomIds
+            );
+            const notReady = assignedRooms.find(r => !Boolean(r.active) || r.housekeepingStatus !== 'clean');
+            if (notReady) {
+                await connection.rollback();
+                return fail(res, 409, `Assigned room ${notReady.roomNumber} is ${notReady.housekeepingStatus} and unavailable for check-in.`);
+            }
+        }
+
+        const checkedInAt = new Date().toISOString().slice(0, 19).replace('T', ' ');
+        await connection.execute(
+            `UPDATE agh_bookings
+             SET status = 'checked_in', checked_in_at = ?, checked_in_by = ?
+             WHERE id = ?`,
+            [checkedInAt, req.staffUser.username, booking.id]
+        );
+
+        for (const rid of activeRoomIds) {
+            await recordRoomStatusHistory(connection, {
+                roomId: rid,
+                bookingId: booking.id,
+                sourceModule: 'check_in',
+                previousOperationalStatus: 'reserved',
+                nextOperationalStatus: 'occupied',
+                previousHousekeepingStatus: 'clean',
+                nextHousekeepingStatus: 'clean',
+                changedBy: req.staffUser.username,
+                notes: notes.trim() || `Checked in (${reference})`
+            });
+        }
+        await recordAuditLog(
+            connection,
+            req.staffUser,
+            'guest_checked_in',
+            'booking',
+            reference,
+            assignedRoomNumbers.length ? `Rooms: ${assignedRoomNumbers.join(', ')}` : booking.roomType
+        );
+        const checkInCustId = await resolveBookingCustomerId(connection, booking.id);
+        if (checkInCustId) {
+            await createNotification(connection, {
+                recipientScope: 'customer',
+                customerId: checkInCustId,
+                category: 'booking',
+                title: 'Welcome — check-in complete',
+                message: `You are checked in for ${reference}${assignedRoomNumbers.length ? ` (Room ${assignedRoomNumbers.join(', ')})` : ''}.`,
+                referenceType: 'booking',
+                referenceId: reference,
+                dedupKey: `cust:booking:status:${reference}:checked_in`
+            });
+        }
+        await connection.commit();
+        res.json({
+            saved: true,
+            bookingReference: reference,
+            status: 'checked_in',
+            checkedInAt,
+            checkedInBy: req.staffUser.username,
+            assignedRooms: assignedRoomNumbers
+        });
+    } catch (error) {
+        if (connection) await connection.rollback();
+        next(error);
+    } finally {
+        if (connection) connection.release();
+    }
+});
+
+app.get('/api/admin/operations/settlement/:reference', requireRole('manager', 'reception'), async (req, res, next) => {
+    const reference = String(req.params.reference || '').trim().toUpperCase();
+    try {
+        const [rows] = await db.execute(
+            `SELECT id, booking_reference AS bookingReference, customer_name AS customerName,
+                    phone, email, room_type AS roomType, assigned_floor AS floor,
+                    guests, room_count AS roomCount, check_in AS checkIn, check_out AS checkOut,
+                    nights, nightly_rate AS nightlyRate, total_price AS totalPrice,
+                    payment_method AS paymentMethod, payment_status AS paymentStatus, status,
+                    DATE_FORMAT(checked_in_at, '%Y-%m-%d %H:%i:%s') AS checkedInAt,
+                    checked_in_by AS checkedInBy,
+                    DATE_FORMAT(checked_out_at, '%Y-%m-%d %H:%i:%s') AS checkedOutAt,
+                    checked_out_by AS checkedOutBy,
+                    DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS createdAt
+             FROM agh_bookings WHERE booking_reference = ? LIMIT 1`,
+            [reference]
+        );
+        const booking = rows[0];
+        if (!booking) return fail(res, 404, 'Booking not found.');
+        res.json(await calculateBookingSettlement(booking, db));
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.post('/api/admin/operations/check-out/:reference', requireRole('manager', 'reception'), async (req, res, next) => {
+    const reference = String(req.params.reference || '').trim().toUpperCase();
+    const { confirmOutstandingBalance, notes = '' } = req.body || {};
+    if (!stringValue(reference, 5, 24) || typeof notes !== 'string' || notes.length > 500 ||
+        (confirmOutstandingBalance !== undefined && typeof confirmOutstandingBalance !== 'boolean')) {
+        return fail(res, 400, 'Provide a valid booking reference and checkout confirmation.');
+    }
+
+    let connection;
+    try {
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+        const [rows] = await connection.execute(
+            `SELECT id, booking_reference AS bookingReference, customer_name AS customerName,
+                    phone, email, room_type AS roomType, assigned_floor AS floor,
+                    guests, room_count AS roomCount, check_in AS checkIn, check_out AS checkOut,
+                    nights, nightly_rate AS nightlyRate, total_price AS totalPrice,
+                    payment_method AS paymentMethod, payment_status AS paymentStatus, status,
+                    DATE_FORMAT(checked_in_at, '%Y-%m-%d %H:%i:%s') AS checkedInAt,
+                    checked_in_by AS checkedInBy,
+                    DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS createdAt
+             FROM agh_bookings WHERE booking_reference = ? FOR UPDATE`,
+            [reference]
+        );
+        const booking = rows[0];
+        if (!booking) {
+            await connection.rollback();
+            return fail(res, 404, 'Booking not found.');
+        }
+        if (booking.status === 'checked_out') {
+            await connection.rollback();
+            return fail(res, 409, 'Guest has already checked out of this reservation.');
+        }
+        if (booking.status !== 'checked_in') {
+            await connection.rollback();
+            return fail(res, 409, `Only checked-in reservations can be checked out (current status: ${booking.status}).`);
+        }
+
+        const settlement = await calculateBookingSettlement(booking, connection);
+        if (confirmOutstandingBalance === false && settlement.combinedBalanceDue > 0) {
+            await connection.rollback();
+            return fail(res, 409, `Booking ${reference} has an unpaid balance of ${settlement.combinedBalanceDue} ETB. Confirm checkout or record payment first.`);
+        }
+
+        const checkedOutAt = new Date().toISOString().slice(0, 19).replace('T', ' ');
+        await connection.execute(
+            `UPDATE agh_bookings
+             SET status = 'checked_out', checked_out_at = ?, checked_out_by = ?
+             WHERE id = ?`,
+            [checkedOutAt, req.staffUser.username, booking.id]
+        );
+
+        const [assignments] = await connection.execute(
+            'SELECT room_id AS roomId FROM agh_booking_room_assignments WHERE booking_id = ?',
+            [booking.id]
+        );
+        const roomIds = assignments.map(row => Number(row.roomId));
+        if (roomIds.length) {
+            const ph = roomIds.map(() => '?').join(',');
+            await connection.execute(
+                `UPDATE agh_rooms SET housekeeping_status = 'dirty' WHERE id IN (${ph})`,
+                roomIds
+            );
+            await createCheckoutCleaningTasks(
+                connection,
+                roomIds,
+                booking.id,
+                req.staffUser.username,
+                notes.trim() || `Check-out turnover for ${reference}`
+            );
+            for (const rid of roomIds) {
+                await recordRoomStatusHistory(connection, {
+                    roomId: rid,
+                    bookingId: booking.id,
+                    sourceModule: 'check_out',
+                    previousOperationalStatus: 'occupied',
+                    nextOperationalStatus: 'cleaning',
+                    previousHousekeepingStatus: 'clean',
+                    nextHousekeepingStatus: 'dirty',
+                    changedBy: req.staffUser.username,
+                    notes: notes.trim() || `Checked out (${reference}); awaiting cleaning`
+                });
+            }
+        }
+
+        await recordAuditLog(
+            connection,
+            req.staffUser,
+            'guest_checked_out',
+            'booking',
+            reference,
+            `Payment: ${booking.paymentStatus} · Balance due: ${settlement.combinedBalanceDue} ETB`
+        );
+        await createNotification(connection, {
+            recipientScope: 'admin',
+            targetRole: 'manager,reception,housekeeping',
+            category: 'booking',
+            title: 'Guest checked out — room turnover queued',
+            message: `${reference} checked out (${settlement.combinedBalanceDue} ETB balance due); housekeeping turnover queued.`,
+            referenceType: 'booking',
+            referenceId: reference,
+            dedupKey: `admin:booking:checkout:${reference}`
+        });
+        const checkOutCustId = await resolveBookingCustomerId(connection, booking.id);
+        if (checkOutCustId) {
+            await createNotification(connection, {
+                recipientScope: 'customer',
+                customerId: checkOutCustId,
+                category: 'booking',
+                title: 'Check-out complete — share your feedback',
+                message: `Thank you for staying with us (${reference}). You can now submit a verified stay review on our Reviews page.`,
+                referenceType: 'booking',
+                referenceId: reference,
+                dedupKey: `cust:booking:status:${reference}:checked_out`
+            });
+        }
+        await connection.commit();
+
+        const updatedInvoice = {
+            ...settlement.invoice,
+            status: 'checked_out',
+            checkedOutAt,
+            checkedOutBy: req.staffUser.username
+        };
+        res.json({
+            saved: true,
+            bookingReference: reference,
+            status: 'checked_out',
+            paymentStatus: booking.paymentStatus,
+            checkedOutAt,
+            checkedOutBy: req.staffUser.username,
+            settlement: {
+                ...settlement,
+                invoice: updatedInvoice
+            },
+            invoice: updatedInvoice
+        });
+    } catch (error) {
+        if (connection) await connection.rollback();
+        next(error);
+    } finally {
+        if (connection) connection.release();
+    }
+});
+
+app.get('/api/admin/housekeeping/inspections', requireRole('manager', 'housekeeping', 'reception'), async (req, res, next) => {
+    const roomIdParam = req.query.roomId ? Number(req.query.roomId) : null;
+    if (req.query.roomId !== undefined && (!Number.isSafeInteger(roomIdParam) || roomIdParam < 1)) {
+        return fail(res, 400, 'Choose a valid room ID.');
+    }
+    try {
+        const whereSql = roomIdParam ? 'WHERE i.room_id = ?' : '';
+        const params = roomIdParam ? [roomIdParam] : [];
+        const [rows] = await db.execute(
+            `SELECT i.id, i.room_id AS roomId, i.task_id AS taskId, i.result, i.score,
+                    i.inspector_username AS inspectorUsername, i.notes,
+                    DATE_FORMAT(i.inspected_at, '%Y-%m-%d %H:%i:%s') AS inspectedAt,
+                    r.room_number AS roomNumber, r.room_type AS roomType, r.floor
+             FROM agh_room_inspections i
+             JOIN agh_rooms r ON r.id = i.room_id
+             ${whereSql}
+             ORDER BY i.id DESC
+             LIMIT 100`,
+            params
+        );
+        res.json(rows.map(row => ({
+            ...row,
+            id: Number(row.id),
+            roomId: Number(row.roomId),
+            taskId: row.taskId ? Number(row.taskId) : null,
+            score: row.score !== null && row.score !== undefined ? Number(row.score) : null
+        })));
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.post('/api/admin/housekeeping/inspections', requireRole('manager', 'housekeeping'), async (req, res, next) => {
+    const { roomId, taskId = null, result, score = null, notes = '' } = req.body || {};
+    const parsedRoomId = Number(roomId);
+    const parsedTaskId = taskId === null || taskId === '' || taskId === undefined ? null : Number(taskId);
+    const parsedScore = score === null || score === '' || score === undefined ? null : Number(score);
+    if (!Number.isSafeInteger(parsedRoomId) || parsedRoomId < 1 ||
+        (parsedTaskId !== null && (!Number.isSafeInteger(parsedTaskId) || parsedTaskId < 1)) ||
+        !['passed', 'failed'].includes(result) ||
+        (parsedScore !== null && (!Number.isSafeInteger(parsedScore) || parsedScore < 1 || parsedScore > 5)) ||
+        typeof notes !== 'string' || notes.length > 500) {
+        return fail(res, 400, 'Provide a valid room inspection result (passed or failed) and optional score (1–5).');
+    }
+
+    let connection;
+    try {
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+        const [rooms] = await connection.execute(
+            `SELECT id, room_number AS roomNumber, room_type AS roomType,
+                    housekeeping_status AS housekeepingStatus, is_active AS active
+             FROM agh_rooms WHERE id = ? FOR UPDATE`,
+            [parsedRoomId]
+        );
+        const room = rooms[0];
+        if (!room) {
+            await connection.rollback();
+            return fail(res, 404, 'Room not found.');
+        }
+        if (['maintenance', 'out_of_service'].includes(room.housekeepingStatus)) {
+            await connection.rollback();
+            return fail(res, 409, `Room ${room.roomNumber} is currently ${room.housekeepingStatus} and cannot pass inspection until returned to housekeeping.`);
+        }
+
+        const nextHkStatus = result === 'passed' ? 'clean' : 'dirty';
+        await connection.execute(
+            'UPDATE agh_rooms SET housekeeping_status = ? WHERE id = ?',
+            [nextHkStatus, parsedRoomId]
+        );
+        const conflict = await syncRoomInventoryForType(connection, room.roomType);
+        if (conflict) {
+            await connection.rollback();
+            return fail(res, 409, conflict);
+        }
+
+        if (parsedTaskId !== null) {
+            if (result === 'passed') {
+                await connection.execute(
+                    `UPDATE agh_housekeeping_tasks
+                     SET status = 'completed', completed_at = COALESCE(completed_at, UTC_TIMESTAMP()), inspected_by = ?
+                     WHERE id = ? AND room_id = ?`,
+                    [req.staffUser.username, parsedTaskId, parsedRoomId]
+                );
+            } else {
+                await connection.execute(
+                    `UPDATE agh_housekeeping_tasks
+                     SET status = 'in_progress', notes = ?
+                     WHERE id = ? AND room_id = ? AND status IN ('pending', 'in_progress', 'awaiting_inspection')`,
+                    [notes.trim() || 'Inspection failed; re-cleaning required', parsedTaskId, parsedRoomId]
+                );
+            }
+        } else if (result === 'passed') {
+            await connection.execute(
+                `UPDATE agh_housekeeping_tasks
+                 SET status = 'completed', completed_at = COALESCE(completed_at, UTC_TIMESTAMP()), inspected_by = ?
+                 WHERE room_id = ? AND status IN ('pending', 'in_progress', 'awaiting_inspection')`,
+                [req.staffUser.username, parsedRoomId]
+            );
+        }
+
+        const [insert] = await connection.execute(
+            `INSERT INTO agh_room_inspections (room_id, task_id, result, score, inspector_username, notes)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            [parsedRoomId, parsedTaskId, result, parsedScore, req.staffUser.username, notes.trim()]
+        );
+
+        await recordHousekeepingLog(connection, {
+            roomId: parsedRoomId,
+            taskId: parsedTaskId,
+            previousStatus: room.housekeepingStatus,
+            nextStatus: nextHkStatus,
+            changedBy: req.staffUser.username,
+            notes: `Inspection ${result}${notes.trim() ? `: ${notes.trim()}` : ''}`
+        });
+        await recordRoomStatusHistory(connection, {
+            roomId: parsedRoomId,
+            sourceModule: 'inspection',
+            previousOperationalStatus: deriveRoomOperationalStatus(room, null, null),
+            nextOperationalStatus: deriveRoomOperationalStatus({ active: room.active, housekeepingStatus: nextHkStatus }, null, null),
+            previousHousekeepingStatus: room.housekeepingStatus,
+            nextHousekeepingStatus: nextHkStatus,
+            changedBy: req.staffUser.username,
+            notes: `Inspection ${result}${notes.trim() ? `: ${notes.trim()}` : ''}`
+        });
+        await recordAuditLog(connection, req.staffUser, `room_inspection_${result}`, 'room', room.roomNumber, notes.trim() || result);
+        await connection.commit();
+        res.status(201).json({
+            id: Number(insert.insertId),
+            roomId: parsedRoomId,
+            result,
+            housekeepingStatus: nextHkStatus
+        });
+    } catch (error) {
+        if (connection) await connection.rollback();
+        next(error);
+    } finally {
+        if (connection) connection.release();
+    }
+});
+
+app.get('/api/admin/finance/other-income', requireRole('manager', 'accountant'), async (req, res, next) => {
+    const today = hotelToday();
+    const from = typeof req.query.from === 'string' && req.query.from.trim() ? req.query.from.trim() : `${today.slice(0, 7)}-01`;
+    const to = typeof req.query.to === 'string' && req.query.to.trim() ? req.query.to.trim() : today;
+    const category = typeof req.query.category === 'string' ? req.query.category.trim() : '';
+    const method = typeof req.query.method === 'string' ? req.query.method.trim() : '';
+
+    if (!validDate(from) || !validDate(to) || to < from ||
+        (category && !otherIncomeCategories.includes(category)) ||
+        (method && !paymentMethods.includes(method))) {
+        return fail(res, 400, 'Choose valid other-income filters.');
+    }
+
+    const clauses = ['booking_id IS NULL', 'order_id IS NULL', 'paid_at BETWEEN ? AND ?'];
+    const params = [from, to];
+    if (category) {
+        clauses.push('income_category = ?');
+        params.push(category);
+    }
+    if (method) {
+        clauses.push('method = ?');
+        params.push(method);
+    }
+    try {
+        const [rows] = await db.execute(
+            `SELECT id, receipt_number AS receiptNumber,
+                    COALESCE(NULLIF(income_category, ''), 'Other') AS incomeCategory,
+                    COALESCE(NULLIF(income_title, ''), notes) AS incomeTitle,
+                    payment_type AS paymentType, method, amount, reference_code AS referenceCode,
+                    notes, recorded_by AS recordedBy, paid_at AS paidAt,
+                    DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS createdAt
+             FROM agh_payments
+             WHERE ${clauses.join(' AND ')}
+             ORDER BY paid_at DESC, id DESC
+             LIMIT 200`,
+            params
+        );
+        res.json(rows.map(row => ({
+            ...row,
+            id: Number(row.id),
+            amount: Number(row.amount)
+        })));
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.post('/api/admin/finance/other-income', requireRole('manager', 'accountant'), async (req, res, next) => {
+    const {
+        incomeCategory,
+        incomeTitle,
+        method,
+        amount,
+        referenceCode = '',
+        notes = '',
+        paidAt = hotelToday(),
+        idempotencyKey
+    } = req.body || {};
+
+    if (!otherIncomeCategories.includes(incomeCategory) ||
+        !stringValue(incomeTitle, 2, 120) ||
+        !paymentMethods.includes(method) ||
+        !Number.isSafeInteger(amount) || amount < 1 || amount > 100000000 ||
+        typeof referenceCode !== 'string' || referenceCode.length > 80 ||
+        typeof notes !== 'string' || notes.length > 300 ||
+        !validDate(paidAt) ||
+        (idempotencyKey !== undefined && !stringValue(idempotencyKey, 12, 64))) {
+        return fail(res, 400, 'Provide a valid other-income category, title, method, positive amount, and date.');
+    }
+
+    try {
+        const result = await recordOtherIncomeTransaction(req, {
+            incomeCategory,
+            incomeTitle,
+            method,
+            amount,
+            referenceCode,
+            notes,
+            paidAt,
+            idempotencyKey
+        });
+        if (result.error) return fail(res, result.errorStatus, result.error);
+        res.status(result.status).json(result.payload);
+    } catch (error) {
+        if (isDuplicateEntryError(error)) return fail(res, 409, 'This other-income transaction has already been recorded.');
+        next(error);
+    }
+});
+
+app.get('/api/admin/finance/summary', requireRole('manager', 'accountant'), async (req, res, next) => {
+    const today = hotelToday();
+    const defaultFrom = `${today.slice(0, 7)}-01`;
+    const from = typeof req.query.from === 'string' && req.query.from.trim() ? req.query.from.trim() : defaultFrom;
+    const to = typeof req.query.to === 'string' && req.query.to.trim() ? req.query.to.trim() : today;
+    if (!validDate(from) || !validDate(to) || to < from) {
+        return fail(res, 400, 'Choose a valid financial summary date range.');
+    }
+    try {
+        const [[paymentTotals]] = await db.execute(
+            `SELECT COALESCE(SUM(CASE WHEN booking_id IS NOT NULL AND payment_type = 'payment' THEN amount ELSE 0 END), 0) AS roomCollected,
+                    COALESCE(SUM(CASE WHEN order_id IS NOT NULL AND payment_type = 'payment' THEN amount ELSE 0 END), 0) AS restaurantCollected,
+                    COALESCE(SUM(CASE WHEN booking_id IS NULL AND order_id IS NULL AND payment_type = 'payment' THEN amount ELSE 0 END), 0) AS otherIncomeCollected,
+                    COALESCE(SUM(CASE WHEN booking_id IS NOT NULL AND payment_type = 'refund' THEN amount ELSE 0 END), 0) AS roomRefunded,
+                    COALESCE(SUM(CASE WHEN order_id IS NOT NULL AND payment_type = 'refund' THEN amount ELSE 0 END), 0) AS restaurantRefunded,
+                    COALESCE(SUM(CASE WHEN booking_id IS NULL AND order_id IS NULL AND payment_type = 'refund' THEN amount ELSE 0 END), 0) AS otherRefunded
+             FROM agh_payments
+             WHERE paid_at BETWEEN ? AND ?`,
+            [from, to]
+        );
+        const [otherCategoryRows] = await db.execute(
+            `SELECT COALESCE(NULLIF(income_category, ''), 'Other') AS category,
+                    COALESCE(SUM(amount), 0) AS total
+             FROM agh_payments
+             WHERE booking_id IS NULL AND order_id IS NULL AND payment_type = 'payment'
+               AND paid_at BETWEEN ? AND ?
+             GROUP BY COALESCE(NULLIF(income_category, ''), 'Other')
+             ORDER BY total DESC`,
+            [from, to]
+        );
+        const [[bookingReceivables]] = await db.execute(
+            `SELECT COALESCE(SUM(CASE WHEN b.check_in BETWEEN ? AND ? THEN b.total_price ELSE 0 END), 0) AS billedInRange,
+                    COALESCE(SUM(GREATEST(0, CAST(b.total_price AS SIGNED) - COALESCE(p.net_paid, 0))), 0) AS pendingBalance
+             FROM agh_bookings b
+             LEFT JOIN (
+                 SELECT booking_id,
+                        SUM(CASE WHEN payment_type = 'payment' THEN CAST(amount AS SIGNED) ELSE -CAST(amount AS SIGNED) END) AS net_paid
+                 FROM agh_payments
+                 WHERE booking_id IS NOT NULL
+                 GROUP BY booking_id
+             ) p ON p.booking_id = b.id
+             WHERE b.status IN ('pending', 'confirmed', 'checked_in', 'checked_out')`,
+            [from, to]
+        );
+        const [[orderReceivables]] = await db.execute(
+            `SELECT COALESCE(SUM(CASE WHEN DATE(o.created_at) BETWEEN ? AND ? THEN o.total_price ELSE 0 END), 0) AS billedInRange,
+                    COALESCE(SUM(GREATEST(0, o.total_price - COALESCE(p.net_paid, 0))), 0) AS pendingBalance
+             FROM agh_restaurant_orders o
+             LEFT JOIN (
+                 SELECT order_id,
+                        SUM(CASE WHEN payment_type = 'payment' THEN CAST(amount AS SIGNED) ELSE -CAST(amount AS SIGNED) END) AS net_paid
+                 FROM agh_payments
+                 WHERE order_id IS NOT NULL
+                 GROUP BY order_id
+             ) p ON p.order_id = o.id
+             WHERE o.status <> 'cancelled'`,
+            [from, to]
+        );
+        const [expenseByCategory] = await db.execute(
+            `SELECT category, COALESCE(SUM(amount), 0) AS total
+             FROM agh_expenses
+             WHERE expense_date BETWEEN ? AND ?
+             GROUP BY category
+             ORDER BY total DESC`,
+            [from, to]
+        );
+        const [[supplierPeriodStats]] = await db.execute(
+            `SELECT COALESCE((SELECT SUM(invoice_amount) FROM agh_supplier_invoices WHERE invoice_date BETWEEN ? AND ?), 0) AS invoicesInRange,
+                    COALESCE((SELECT SUM(amount) FROM agh_supplier_payments WHERE payment_date BETWEEN ? AND ?), 0) AS paymentsInRange`,
+            [from, to, from, to]
+        );
+        const [[supplierOutstanding]] = await db.execute(
+            `SELECT COALESCE(SUM(GREATEST(0, i.invoice_amount - COALESCE(paid.amountPaid, 0))), 0) AS outstandingPayables,
+                    COUNT(CASE WHEN (i.invoice_amount - COALESCE(paid.amountPaid, 0)) > 0 THEN 1 END) AS unpaidInvoiceCount
+             FROM agh_supplier_invoices i
+             LEFT JOIN (
+                 SELECT invoice_id, SUM(amount) AS amountPaid
+                 FROM agh_supplier_payments
+                 GROUP BY invoice_id
+             ) paid ON paid.invoice_id = i.id`
+        );
+        const [[inventorySummary]] = await db.execute(
+            `SELECT COUNT(*) AS activeItems,
+                    COALESCE(SUM(quantity * unit_cost), 0) AS totalValuation,
+                    COALESCE(SUM(quantity <= minimum_stock), 0) AS lowStockCount,
+                    COALESCE(SUM(quantity = 0), 0) AS outOfStockCount,
+                    COALESCE(SUM(maximum_stock IS NOT NULL AND quantity > maximum_stock), 0) AS overstockCount
+             FROM agh_inventory_items
+             WHERE is_active = TRUE`
+        );
+        const [[inventoryPurchasePeriod]] = await db.execute(
+            `SELECT COALESCE(SUM(total_cost), 0) AS purchasesCostInRange
+             FROM agh_inventory_transactions
+             WHERE transaction_type = 'purchase'
+               AND created_at >= CONCAT(?, ' 00:00:00')
+               AND created_at < DATE_ADD(?, INTERVAL 1 DAY)`,
+            [from, to]
+        );
+        const [lowStockAlerts] = await db.execute(
+            `SELECT a.id AS alertId, a.item_id AS itemId, a.condition_type AS conditionType,
+                    i.sku, i.name AS itemName, i.quantity, i.minimum_stock AS minimumStock, i.unit_cost AS unitCost,
+                    s.company_name AS preferredSupplierName, a.acknowledged_by AS acknowledgedBy,
+                    DATE_FORMAT(a.created_at, '%Y-%m-%d %H:%i:%s') AS createdAt
+             FROM agh_inventory_alerts a
+             JOIN agh_inventory_items i ON i.id = a.item_id
+             LEFT JOIN agh_suppliers s ON s.id = i.preferred_supplier_id
+             WHERE a.is_active = TRUE
+             ORDER BY FIELD(a.condition_type, 'out_of_stock', 'low_stock', 'overstock'), a.created_at DESC
+             LIMIT 25`
+        );
+
+        const roomCollected = Number(paymentTotals.roomCollected || 0);
+        const restaurantCollected = Number(paymentTotals.restaurantCollected || 0);
+        const otherIncomeCollected = Number(paymentTotals.otherIncomeCollected || 0);
+        const roomRefunded = Number(paymentTotals.roomRefunded || 0);
+        const restaurantRefunded = Number(paymentTotals.restaurantRefunded || 0);
+        const otherRefunded = Number(paymentTotals.otherRefunded || 0);
+        const totalGrossCollected = roomCollected + restaurantCollected + otherIncomeCollected;
+        const totalRefunds = roomRefunded + restaurantRefunded + otherRefunded;
+        const netCollectedRevenue = totalGrossCollected - totalRefunds;
+
+        const normalizedExpenses = expenseByCategory.map(row => ({
+            category: row.category,
+            total: Number(row.total || 0)
+        }));
+        const operatingExpensesTotal = normalizedExpenses.reduce((sum, row) => sum + row.total, 0);
+        const maintenanceExpensesTotal = (normalizedExpenses.find(row => row.category === 'Maintenance') || { total: 0 }).total;
+        const supplierPaymentsInRange = Number(supplierPeriodStats.paymentsInRange || 0);
+        const netOperatingProfit = netCollectedRevenue - operatingExpensesTotal;
+        const netCashAfterSupplierPayments = netOperatingProfit - supplierPaymentsInRange;
+
+        res.json({
+            from,
+            to,
+            revenue: {
+                roomCollected,
+                restaurantCollected,
+                otherIncomeCollected,
+                roomRefunded,
+                restaurantRefunded,
+                otherRefunded,
+                totalGrossCollected,
+                totalRefunds,
+                netCollectedRevenue,
+                roomBilledInRange: Number(bookingReceivables.billedInRange || 0),
+                roomPendingBalance: Number(bookingReceivables.pendingBalance || 0),
+                restaurantBilledInRange: Number(orderReceivables.billedInRange || 0),
+                restaurantPendingBalance: Number(orderReceivables.pendingBalance || 0),
+                otherIncomeByCategory: otherCategoryRows.map(row => ({
+                    category: row.category,
+                    total: Number(row.total || 0)
+                }))
+            },
+            expenses: {
+                operatingExpensesTotal,
+                maintenanceExpensesTotal,
+                byCategory: normalizedExpenses
+            },
+            suppliers: {
+                invoicesInRange: Number(supplierPeriodStats.invoicesInRange || 0),
+                paymentsInRange: supplierPaymentsInRange,
+                outstandingPayables: Number(supplierOutstanding.outstandingPayables || 0),
+                unpaidInvoiceCount: Number(supplierOutstanding.unpaidInvoiceCount || 0)
+            },
+            profitAndLoss: {
+                netCollectedRevenue,
+                operatingExpensesTotal,
+                netOperatingProfit,
+                supplierPaymentsInRange,
+                netCashAfterSupplierPayments
+            },
+            inventory: {
+                activeItems: Number(inventorySummary.activeItems || 0),
+                totalValuation: Number(inventorySummary.totalValuation || 0),
+                lowStockCount: Number(inventorySummary.lowStockCount || 0),
+                outOfStockCount: Number(inventorySummary.outOfStockCount || 0),
+                overstockCount: Number(inventorySummary.overstockCount || 0),
+                purchasesCostInRange: Number(inventoryPurchasePeriod.purchasesCostInRange || 0),
+                activeAlerts: lowStockAlerts.map(row => ({
+                    ...row,
+                    alertId: Number(row.alertId),
+                    itemId: Number(row.itemId),
+                    quantity: Number(row.quantity || 0),
+                    minimumStock: Number(row.minimumStock || 0),
+                    unitCost: Number(row.unitCost || 0)
+                }))
+            }
+        });
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.get('/api/admin/finance/ledger', requireRole('manager', 'accountant'), async (req, res, next) => {
+    const today = hotelToday();
+    const defaultFrom = `${today.slice(0, 7)}-01`;
+    const from = typeof req.query.from === 'string' && req.query.from.trim() ? req.query.from.trim() : defaultFrom;
+    const to = typeof req.query.to === 'string' && req.query.to.trim() ? req.query.to.trim() : today;
+    const entryType = typeof req.query.entryType === 'string' ? req.query.entryType.trim() : '';
+    const method = typeof req.query.method === 'string' ? req.query.method.trim() : '';
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+
+    const validEntryTypes = ['', 'room_payment', 'restaurant_payment', 'other_income', 'refund', 'expense', 'supplier_payment'];
+    if (!validDate(from) || !validDate(to) || to < from ||
+        !validEntryTypes.includes(entryType) ||
+        search.length > 120 || method.length > 40) {
+        return fail(res, 400, 'Choose valid financial ledger filters.');
+    }
+
+    try {
+        const [rows] = await db.execute(
+            `SELECT * FROM (
+                SELECT CONCAT('PAY-', p.id) AS ledgerId,
+                       CASE
+                           WHEN p.payment_type = 'refund' THEN 'refund'
+                           WHEN p.booking_id IS NOT NULL THEN 'room_payment'
+                           WHEN p.order_id IS NOT NULL THEN 'restaurant_payment'
+                           ELSE 'other_income'
+                       END AS entryType,
+                       CASE WHEN p.payment_type = 'refund' THEN 'outflow' ELSE 'inflow' END AS direction,
+                       p.receipt_number AS referenceNumber,
+                       COALESCE(
+                           NULLIF(p.income_category, ''),
+                           IF(p.booking_id IS NOT NULL, 'Room Booking', IF(p.order_id IS NOT NULL, 'Restaurant Order', 'Other'))
+                       ) AS category,
+                       COALESCE(
+                           NULLIF(p.income_title, ''),
+                           b.booking_reference,
+                           o.order_number,
+                           'General Payment'
+                       ) AS title,
+                       p.method AS method,
+                       p.amount AS amount,
+                       p.paid_at AS entryDate,
+                       p.notes AS notes,
+                       p.recorded_by AS recordedBy,
+                       DATE_FORMAT(p.created_at, '%Y-%m-%d %H:%i:%s') AS recordedAt,
+                       1 AS affectsOperatingPnl
+                FROM agh_payments p
+                LEFT JOIN agh_bookings b ON b.id = p.booking_id
+                LEFT JOIN agh_restaurant_orders o ON o.id = p.order_id
+                WHERE p.paid_at BETWEEN ? AND ?
+
+                UNION ALL
+
+                SELECT CONCAT('EXP-', e.id) AS ledgerId,
+                       'expense' AS entryType,
+                       'outflow' AS direction,
+                       CONCAT('EXP-', e.id) AS referenceNumber,
+                       e.category AS category,
+                       e.title AS title,
+                       'Operating Expense' AS method,
+                       e.amount AS amount,
+                       e.expense_date AS entryDate,
+                       e.notes AS notes,
+                       e.recorded_by AS recordedBy,
+                       DATE_FORMAT(e.created_at, '%Y-%m-%d %H:%i:%s') AS recordedAt,
+                       1 AS affectsOperatingPnl
+                FROM agh_expenses e
+                WHERE e.expense_date BETWEEN ? AND ?
+
+                UNION ALL
+
+                SELECT CONCAT('SUP-', sp.id) AS ledgerId,
+                       'supplier_payment' AS entryType,
+                       'outflow' AS direction,
+                       COALESCE(NULLIF(sp.reference_number, ''), i.invoice_number) AS referenceNumber,
+                       'Supplier Payable' AS category,
+                       CONCAT(s.company_name, ' · Invoice ', i.invoice_number) AS title,
+                       sp.payment_method AS method,
+                       sp.amount AS amount,
+                       sp.payment_date AS entryDate,
+                       sp.notes AS notes,
+                       sp.recorded_by AS recordedBy,
+                       DATE_FORMAT(sp.created_at, '%Y-%m-%d %H:%i:%s') AS recordedAt,
+                       0 AS affectsOperatingPnl
+                FROM agh_supplier_payments sp
+                JOIN agh_supplier_invoices i ON i.id = sp.invoice_id
+                JOIN agh_suppliers s ON s.id = i.supplier_id
+                WHERE sp.payment_date BETWEEN ? AND ?
+            ) ledger
+            ORDER BY entryDate DESC, recordedAt DESC
+            LIMIT 400`,
+            [from, to, from, to, from, to]
+        );
+
+        const allEntries = rows.map(row => ({
+            ...row,
+            amount: Number(row.amount || 0),
+            affectsOperatingPnl: Boolean(row.affectsOperatingPnl)
+        }));
+
+        const inflows = allEntries
+            .filter(entry => entry.direction === 'inflow')
+            .reduce((sum, entry) => sum + entry.amount, 0);
+        const refunds = allEntries
+            .filter(entry => entry.entryType === 'refund')
+            .reduce((sum, entry) => sum + entry.amount, 0);
+        const operatingExpenses = allEntries
+            .filter(entry => entry.entryType === 'expense')
+            .reduce((sum, entry) => sum + entry.amount, 0);
+        const supplierPayments = allEntries
+            .filter(entry => entry.entryType === 'supplier_payment')
+            .reduce((sum, entry) => sum + entry.amount, 0);
+
+        const term = search.toLowerCase();
+        const filteredEntries = allEntries.filter(entry =>
+            (!entryType || entry.entryType === entryType) &&
+            (!method || entry.method === method) &&
+            (!term ||
+                String(entry.referenceNumber).toLowerCase().includes(term) ||
+                String(entry.category).toLowerCase().includes(term) ||
+                String(entry.title).toLowerCase().includes(term) ||
+                String(entry.notes).toLowerCase().includes(term))
+        );
+
+        res.json({
+            from,
+            to,
+            totals: {
+                inflows,
+                refunds,
+                netRevenue: inflows - refunds,
+                operatingExpenses,
+                supplierPayments,
+                netProfit: inflows - refunds - operatingExpenses
+            },
+            entries: filteredEntries.slice(0, 250)
+        });
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.get('/api/admin/finance/audit-logs', requireRole('manager', 'accountant'), async (req, res, next) => {
+    try {
+        const [rows] = await db.execute(
+            `SELECT id, actor_username AS actorUsername, actor_role AS actorRole,
+                    action, target_type AS targetType, target_id AS targetId,
+                    details, DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS createdAt
+             FROM agh_audit_logs
+             WHERE target_type IN ('booking', 'order', 'other_income', 'expense', 'supplier', 'supplier_invoice', 'payment')
+             ORDER BY id DESC LIMIT 100`
+        );
+        res.json(rows.map(row => ({ ...row, id: Number(row.id) })));
+    } catch (error) {
+        next(error);
+    }
+});
+
+function adminRoleCanAccessNotification(role, recipientScope, targetRole) {
+    if (recipientScope !== 'admin') return false;
+    const raw = String(targetRole || '').trim();
+    if (!raw || raw === 'all') return true;
+    return raw.split(',').map(item => item.trim()).filter(Boolean).includes(role);
+}
+
+app.get('/api/admin/notifications', async (req, res, next) => {
+    const status = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+    const category = typeof req.query.category === 'string' ? req.query.category.trim() : '';
+    const limitRaw = req.query.limit !== undefined ? Number(req.query.limit) : 50;
+    if ((status && !['unread', 'read'].includes(status)) ||
+        (category && !notificationCategories.includes(category)) ||
+        !Number.isSafeInteger(limitRaw) || limitRaw < 1 || limitRaw > 100) {
+        return fail(res, 400, 'Provide valid notification filter options.');
+    }
+    const role = req.staffUser.role;
+    try {
+        const filters = [
+            "recipient_scope = 'admin'",
+            "(target_role = '' OR target_role = 'all' OR FIND_IN_SET(?, target_role) > 0)"
+        ];
+        const params = [role];
+        if (status === 'unread') filters.push('is_read = FALSE');
+        if (status === 'read') filters.push('is_read = TRUE');
+        if (category) {
+            filters.push('category = ?');
+            params.push(category);
+        }
+        const [rows] = await db.execute(
+            `SELECT id, target_role AS targetRole, category, title, message,
+                    reference_type AS referenceType, reference_id AS referenceId,
+                    is_read AS isRead, read_by AS readBy,
+                    DATE_FORMAT(read_at, '%Y-%m-%d %H:%i:%s') AS readAt,
+                    DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS createdAt
+             FROM agh_notifications
+             WHERE ${filters.join(' AND ')}
+             ORDER BY is_read ASC, id DESC
+             LIMIT ${limitRaw}`,
+            params
+        );
+        const [[counts]] = await db.execute(
+            `SELECT COALESCE(SUM(is_read = FALSE), 0) AS unreadCount
+             FROM agh_notifications
+             WHERE recipient_scope = 'admin'
+               AND (target_role = '' OR target_role = 'all' OR FIND_IN_SET(?, target_role) > 0)`,
+            [role]
+        );
+        res.json({
+            unreadCount: Number(counts ? counts.unreadCount : 0),
+            notifications: rows.map(row => ({
+                ...row,
+                id: Number(row.id),
+                isRead: Boolean(row.isRead)
+            }))
+        });
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.patch('/api/admin/notifications/:id/read', async (req, res, next) => {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id < 1) {
+        return fail(res, 400, 'Provide a valid notification ID.');
+    }
+    const role = req.staffUser.role;
+    try {
+        const [rows] = await db.execute(
+            `SELECT id, recipient_scope AS recipientScope, target_role AS targetRole
+             FROM agh_notifications WHERE id = ? LIMIT 1`,
+            [id]
+        );
+        const existing = rows[0];
+        if (!existing) return fail(res, 404, 'Notification not found.');
+        if (!adminRoleCanAccessNotification(role, existing.recipientScope, existing.targetRole)) {
+            return fail(res, 403, 'Your staff role does not have access to this notification.');
+        }
+        await db.execute(
+            `UPDATE agh_notifications
+             SET is_read = TRUE, read_at = COALESCE(read_at, UTC_TIMESTAMP()), read_by = COALESCE(read_by, ?)
+             WHERE id = ?`,
+            [req.staffUser.username, id]
+        );
+        const [[counts]] = await db.execute(
+            `SELECT COALESCE(SUM(is_read = FALSE), 0) AS unreadCount
+             FROM agh_notifications
+             WHERE recipient_scope = 'admin'
+               AND (target_role = '' OR target_role = 'all' OR FIND_IN_SET(?, target_role) > 0)`,
+            [role]
+        );
+        res.json({ saved: true, unreadCount: Number(counts ? counts.unreadCount : 0) });
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.post('/api/admin/notifications/read-all', async (req, res, next) => {
+    const category = req.body && typeof req.body.category === 'string' ? req.body.category.trim() : '';
+    if (category && !notificationCategories.includes(category)) {
+        return fail(res, 400, 'Choose a valid notification category.');
+    }
+    const role = req.staffUser.role;
+    try {
+        const filters = [
+            "recipient_scope = 'admin'",
+            "(target_role = '' OR target_role = 'all' OR FIND_IN_SET(?, target_role) > 0)",
+            'is_read = FALSE'
+        ];
+        const params = [req.staffUser.username, role];
+        if (category) {
+            filters.push('category = ?');
+            params.push(category);
+        }
+        const [result] = await db.execute(
+            `UPDATE agh_notifications
+             SET is_read = TRUE, read_at = COALESCE(read_at, UTC_TIMESTAMP()), read_by = COALESCE(read_by, ?)
+             WHERE ${filters.join(' AND ')}`,
+            params
+        );
+        const [[counts]] = await db.execute(
+            `SELECT COALESCE(SUM(is_read = FALSE), 0) AS unreadCount
+             FROM agh_notifications
+             WHERE recipient_scope = 'admin'
+               AND (target_role = '' OR target_role = 'all' OR FIND_IN_SET(?, target_role) > 0)`,
+            [role]
+        );
+        res.json({
+            updatedCount: Number(result.affectedRows || 0),
+            unreadCount: Number(counts ? counts.unreadCount : 0)
+        });
+    } catch (error) {
+        next(error);
+    }
+});
+
 app.use('/api', (req, res) => fail(res, 404, 'API endpoint not found.'));
 app.use((error, req, res, next) => {
     if (res.headersSent) return next(error);
@@ -5656,13 +9629,10 @@ app.use((error, req, res, next) => {
 });
 
 async function start() {
-    if (!process.env.DB_HOST || !process.env.DB_USER || !process.env.DB_NAME ||
-        process.env.DB_PASSWORD === undefined) {
-        throw new Error('Set DB_HOST, DB_USER, DB_PASSWORD, and DB_NAME in the environment.');
-    }
+    assertDatabaseConfiguration(process.env);
     await createSchema();
     await runMigrations();
-    app.listen(PORT, () => {
+    listenApplication(() => {
         console.log(`Aderavanta Hotel Server running on port ${PORT}`);
         if (!adminConfigured()) {
             console.warn('Admin dashboard is disabled until ADMIN_USERNAME and ADMIN_PASSWORD are configured.');
@@ -5693,8 +9663,11 @@ module.exports = {
     schemaMigrations,
     ensureColumn,
     ensureIndex,
+    assertDatabaseConfiguration,
+    listenApplication,
     db,
     adminSessions,
     customerSessions,
-    chapaClient
+    chapaClient,
+    createNotification
 };

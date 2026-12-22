@@ -17,7 +17,7 @@
             <button class="language-toggle" id="accountLanguageToggle" type="button" aria-label="Switch language to Afaan Oromo">Afaan Oromo</button>
         </div>
 
-        <header class="admin-heading">
+        <header class="admin-heading customer-portal-hero">
             <p class="section-label" id="accountLabel">GUEST PORTAL</p>
             <h1 id="accountHeading">Customer Account</h1>
             <p id="accountSubtitle">Sign in or create an account to manage your room reservations, booking history, and restaurant orders.</p>
@@ -30,7 +30,10 @@
                 <label for="loginEmail" id="loginEmailLabel">Email address</label>
                 <input id="loginEmail" name="email" type="email" autocomplete="email" maxlength="254" required>
                 <label for="loginPassword" id="loginPasswordLabel">Password</label>
-                <input id="loginPassword" name="password" type="password" autocomplete="current-password" required>
+                <div class="password-field-wrap">
+                    <input id="loginPassword" name="password" type="password" autocomplete="current-password" required>
+                    <button type="button" class="password-toggle-btn" id="toggleLoginPassword" aria-label="Show password" aria-pressed="false">Show</button>
+                </div>
                 <button class="btn btn-primary" id="loginSubmitBtn" type="submit">Sign in</button>
                 <p class="admin-message" id="customerLoginMessage" role="status" aria-live="polite"></p>
             </form>
@@ -45,7 +48,10 @@
                 <label for="registerPhone" id="registerPhoneLabel">Phone number</label>
                 <input id="registerPhone" name="phone" type="tel" autocomplete="tel" minlength="7" maxlength="20" placeholder="09XXXXXXXX" required>
                 <label for="registerPassword" id="registerPasswordLabel">Password (8+ characters)</label>
-                <input id="registerPassword" name="password" type="password" autocomplete="new-password" minlength="8" maxlength="256" required>
+                <div class="password-field-wrap">
+                    <input id="registerPassword" name="password" type="password" autocomplete="new-password" minlength="8" maxlength="256" required>
+                    <button type="button" class="password-toggle-btn" id="toggleRegisterPassword" aria-label="Show password" aria-pressed="false">Show</button>
+                </div>
                 <button class="btn btn-primary" id="registerSubmitBtn" type="submit">Create account</button>
                 <p class="admin-message" id="customerRegisterMessage" role="status" aria-live="polite"></p>
             </form>
@@ -63,16 +69,19 @@
             </div>
             <p class="admin-message" id="customerDashboardMessage" role="status" aria-live="polite"></p>
 
-            <div class="admin-summary-grid">
+            <div class="admin-summary-grid customer-summary-grid">
                 <article class="admin-summary-card"><span id="sumTotalLabel">Total bookings</span><strong id="summaryTotalBookings">0</strong></article>
                 <article class="admin-summary-card"><span id="sumActiveLabel">Active / upcoming stays</span><strong id="summaryActiveBookings">0</strong></article>
                 <article class="admin-summary-card"><span id="sumHistoryLabel">Booking history</span><strong id="summaryPastBookings">0</strong></article>
                 <article class="admin-summary-card"><span id="sumOrdersLabel">Restaurant orders</span><strong id="summaryCustomerOrders">0</strong></article>
+                <article class="admin-summary-card"><span id="sumNotifLabel">Unread notifications</span><strong id="summaryCustomerNotifications">0</strong></article>
             </div>
 
             <div class="admin-tabs" role="tablist" aria-label="Customer dashboard">
                 <button class="admin-tab is-active" id="tabBookingsBtn" type="button" role="tab" aria-selected="true" data-customer-tab="bookings">My bookings &amp; history</button>
                 <button class="admin-tab" id="tabOrdersBtn" type="button" role="tab" aria-selected="false" data-customer-tab="orders">My orders</button>
+                <button class="admin-tab" id="tabNotificationsBtn" type="button" role="tab" aria-selected="false" data-customer-tab="notifications"><span id="tabNotificationsLabel">Notifications</span> <span class="notif-badge" id="customerNotifTabBadge" hidden>0</span></button>
+                <button class="admin-tab" id="tabReviewsBtn" type="button" role="tab" aria-selected="false" data-customer-tab="reviews">Feedback &amp; reviews</button>
                 <button class="admin-tab" id="tabProfileBtn" type="button" role="tab" aria-selected="false" data-customer-tab="profile">Profile &amp; password</button>
             </div>
 
@@ -91,6 +100,43 @@
                 <div class="admin-section-card">
                     <h2 id="ordersHeading">My restaurant orders</h2>
                     <div class="admin-card-list" id="customerOrderList"></div>
+                </div>
+            </section>
+
+            <section class="admin-panel" id="customerPanelNotifications" role="tabpanel" hidden>
+                <div class="admin-section-card">
+                    <div class="admin-list-toolbar">
+                        <h2 id="notificationsHeading">Notifications</h2>
+                        <div class="admin-inline-form">
+                            <select id="customerNotifStatus" aria-label="Filter notifications by status">
+                                <option id="optNotifAll" value="">All</option>
+                                <option id="optNotifUnread" value="unread">Unread only</option>
+                                <option id="optNotifRead" value="read">Read</option>
+                            </select>
+                            <select id="customerNotifCategory" aria-label="Filter notifications by category">
+                                <option id="optNotifCatAll" value="">All categories</option>
+                                <option id="optNotifCatBooking" value="booking">Bookings</option>
+                                <option id="optNotifCatPayment" value="payment">Payments</option>
+                                <option id="optNotifCatOrder" value="order">Restaurant orders</option>
+                                <option id="optNotifCatReview" value="review">Reviews</option>
+                            </select>
+                            <button class="btn btn-outline" id="customerNotifMarkAll" type="button">Mark all read</button>
+                        </div>
+                    </div>
+                    <div class="admin-card-list" id="customerNotificationList"></div>
+                </div>
+            </section>
+
+            <section class="admin-panel" id="customerPanelReviews" role="tabpanel" hidden>
+                <div class="admin-section-card">
+                    <div class="admin-list-toolbar">
+                        <div>
+                            <h2 id="customerFeedbackHeading">My feedback &amp; hotel responses</h2>
+                            <p id="customerReviewEligibleNote">Reviews for completed stays appear here along with moderation status and hotel replies.</p>
+                        </div>
+                        <a class="btn btn-primary" id="customerSubmitReviewLink" href="/reviews#submit-review">Submit or view reviews</a>
+                    </div>
+                    <div class="admin-card-list" id="customerFeedbackList"></div>
                 </div>
             </section>
 
@@ -114,6 +160,7 @@
             </section>
         </section>
     </main>
+    <div class="agh-toast-stack" id="customerToastStack" aria-live="polite"></div>
     <script src="/account.js" defer></script>
 </body>
 </html>

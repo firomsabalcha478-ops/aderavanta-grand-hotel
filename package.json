@@ -2,9 +2,11 @@
   "name": "grand",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test server.test.js",
+    "test": "node --test server.test.js scripts/seed-demo-rooms.test.js scripts/seed-demo-menu.test.js",
     "test:integration": "node --test mysql.integration.test.js",
-    "chapa:check": "node scripts/chapa-sandbox-check.js"
+    "chapa:check": "node scripts/chapa-sandbox-check.js",
+    "seed:demo-rooms": "node scripts/seed-demo-rooms.js",
+    "seed:demo-menu": "node scripts/seed-demo-menu.js"
   },
   "dependencies": {
     "dotenv": "^18.0.10",

@@ -145,15 +145,14 @@ if (!prefersReducedMotion && "IntersectionObserver" in window) {
     document.body.classList.add("scroll-effects-ready");
     revealObserver = new IntersectionObserver(function (entries) {
         entries.forEach(function (entry) {
-            if (entry.isIntersecting && entry.intersectionRatio >= 0.08) {
+            if (entry.isIntersecting) {
                 entry.target.classList.add("is-visible");
-            } else if (entry.intersectionRatio === 0) {
-                entry.target.classList.remove("is-visible");
+                revealObserver.unobserve(entry.target);
             }
         });
     }, {
-        threshold: [0, 0.08],
-        rootMargin: "0px 0px -24px 0px"
+        threshold: 0.01,
+        rootMargin: "120px 0px 120px 0px"
     });
 }
 
@@ -283,6 +282,14 @@ if (roomSearch && roomResults && roomCards.length && roomFilterButtons.length) {
 
 const roomAvailabilityLabels = document.querySelectorAll("[data-room-availability]");
 const bookingRates = new Map();
+const demoRoomTypes = new Set();
+const demoDataNotice = document.getElementById("demoDataNotice");
+
+function showDemoDataNotice() {
+    if (demoDataNotice) {
+        demoDataNotice.hidden = false;
+    }
+}
 
 if (roomAvailabilityLabels.length) {
     fetch("/api/booking-rooms")
@@ -304,12 +311,16 @@ if (roomAvailabilityLabels.length) {
                     throw new Error("Room booking information contains an invalid room.");
                 }
                 bookingRates.set(room.roomType, room.nightlyRate);
+                if (room.isDemoData === true) {
+                    demoRoomTypes.add(room.roomType);
+                    showDemoDataNotice();
+                }
             });
 
             document.querySelectorAll("[data-room-rate]").forEach(function (label) {
                 const rate = bookingRates.get(label.dataset.roomRate);
                 label.textContent = Number.isSafeInteger(rate)
-                    ? `${new Intl.NumberFormat("en").format(rate)} ETB / night`
+                    ? `${new Intl.NumberFormat("en").format(rate)} ETB / night${demoRoomTypes.has(label.dataset.roomRate) ? " · DEMO ONLY" : ""}`
                     : "Call us for rates";
             });
             const bookingRoomSelect = document.getElementById("room");
@@ -335,7 +346,10 @@ if (roomAvailabilityLabels.length) {
 const foodMenuContainer = document.getElementById("foodMenu");
 
 if (foodMenuContainer) {
-    const menuFilters = Array.from(document.querySelectorAll(".food-filter[data-menu-filter]"));
+    const menuFilterContainer = document.getElementById("menuCategoryFilters");
+    const menuSearch = document.getElementById("foodMenuSearch");
+    const demoPricingNotice = document.getElementById("menuDemoPricingNotice");
+    let menuFilters = Array.from(document.querySelectorAll(".food-filter[data-menu-filter]"));
     const cartItemsContainer = document.getElementById("orderItems");
     const cartCount = document.getElementById("cartCount");
     const orderTotal = document.getElementById("orderTotal");
@@ -349,9 +363,13 @@ if (foodMenuContainer) {
     const submitFoodOrder = document.getElementById("submitFoodOrder");
     const foodCart = new Map();
     let activeMenuFilter = "All";
+    let menuSearchTerm = "";
 
     function formatEtb(amount) {
-        return `${new Intl.NumberFormat("en").format(amount)} ETB`;
+        return `${new Intl.NumberFormat("en", {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2
+        }).format(amount)} ETB`;
     }
 
     function setOrderNotice(message, isError) {
@@ -371,7 +389,7 @@ if (foodMenuContainer) {
 
         cartItemsContainer.replaceChildren();
         let quantityTotal = 0;
-        let priceTotal = 0;
+        let priceTotalCents = 0;
 
         foodCart.forEach(function (entry, foodId) {
             const row = document.createElement("div");
@@ -382,7 +400,8 @@ if (foodMenuContainer) {
             const name = document.createElement("h4");
             name.textContent = entry.food.name;
             const price = document.createElement("p");
-            price.textContent = `${formatEtb(entry.food.price)} each · ${formatEtb(entry.food.price * entry.quantity)} total`;
+            const unitPriceCents = Math.round(entry.food.price * 100);
+            price.textContent = `${formatEtb(unitPriceCents / 100)} each · ${formatEtb(unitPriceCents * entry.quantity / 100)} total`;
             itemDetails.append(name, price);
 
             const controls = document.createElement("div");
@@ -423,7 +442,7 @@ if (foodMenuContainer) {
             cartItemsContainer.appendChild(row);
 
             quantityTotal += entry.quantity;
-            priceTotal += entry.food.price * entry.quantity;
+            priceTotalCents += unitPriceCents * entry.quantity;
         });
 
         if (foodCart.size === 0) {
@@ -435,7 +454,7 @@ if (foodMenuContainer) {
 
         cartCount.textContent = String(quantityTotal);
         cartCount.setAttribute("aria-label", `${quantityTotal} ${quantityTotal === 1 ? "item" : "items"}`);
-        orderTotal.textContent = formatEtb(priceTotal);
+        orderTotal.textContent = formatEtb(priceTotalCents / 100);
         submitFoodOrder.disabled = foodCart.size === 0;
     }
 
@@ -443,32 +462,47 @@ if (foodMenuContainer) {
         const categories = Array.isArray(item.categories) ? item.categories : [item.category];
         const normalized = new Set();
         categories.forEach(function (category) {
-            if (category === "Lunch" || category === "Dinner") {
+            if (typeof category !== "string") return;
+            const trimmed = category.trim();
+            if (!trimmed) return;
+            if (trimmed === "Lunch" || trimmed === "Dinner") {
                 normalized.add("Lunch & Dinner");
-            } else if (category === "Drinks and Juices") {
+            } else if (trimmed === "Drinks and Juices") {
                 const name = item.name.toLocaleLowerCase();
                 normalized.add(/coffee|tea|chocolate|macchiato|milk/.test(name)
                     ? "Hot Drinks"
                     : /juice|fruit|smoothie|lemonade/.test(name)
                         ? "Fresh Juices"
                         : "Cold Drinks");
-            } else if ([
-                "Ethiopian Breakfast",
-                "Ethiopian Traditional Food",
-                "Fast Food",
-                "Hot Drinks",
-                "Fresh Juices",
-                "Cold Drinks",
-                "Special Drinks"
-            ].includes(category)) {
-                normalized.add(category);
+            } else {
+                normalized.add(trimmed);
             }
         });
         return Array.from(normalized);
     }
 
-    function renderMenuCards(items) {
+    function renderMenuFilters(categories) {
+        if (!menuFilterContainer) return;
+        menuFilterContainer.replaceChildren();
+        const availableCategories = ["All", ...new Set(categories.filter(category =>
+            typeof category === "string" && category.trim()
+        ))];
+        if (!availableCategories.includes(activeMenuFilter)) activeMenuFilter = "All";
+        availableCategories.forEach(function (category) {
+            const button = document.createElement("button");
+            button.className = `food-filter${category === activeMenuFilter ? " is-active" : ""}`;
+            button.type = "button";
+            button.dataset.menuFilter = category;
+            button.setAttribute("aria-pressed", String(category === activeMenuFilter));
+            button.textContent = category;
+            menuFilterContainer.appendChild(button);
+        });
+        menuFilters = Array.from(menuFilterContainer.querySelectorAll("[data-menu-filter]"));
+    }
+
+    function renderMenuCards(items, categories) {
         foodMenuContainer.replaceChildren();
+        renderMenuFilters(categories);
         items.forEach(function (item) {
             const categories = normalizeCategories(item);
             const card = document.createElement("article");
@@ -550,8 +584,10 @@ if (foodMenuContainer) {
             }
             const isVisible = activeMenuFilter === "All" ||
                 categories.includes(activeMenuFilter);
-            card.hidden = !isVisible;
-            if (isVisible) {
+            const searchText = `${card.foodItem.name} ${card.foodItem.description} ${card.foodItem.category}`.toLocaleLowerCase();
+            const matchesSearch = !menuSearchTerm || searchText.includes(menuSearchTerm);
+            card.hidden = !isVisible || !matchesSearch;
+            if (isVisible && matchesSearch) {
                 visibleCount += 1;
             }
         });
@@ -567,8 +603,10 @@ if (foodMenuContainer) {
         }
     }
 
-    menuFilters.forEach(function (button) {
-        button.addEventListener("click", function () {
+    if (menuFilterContainer) {
+        menuFilterContainer.addEventListener("click", function (event) {
+            const button = event.target.closest("[data-menu-filter]");
+            if (!button) return;
             activeMenuFilter = button.dataset.menuFilter;
             menuFilters.forEach(function (filterButton) {
                 const isActive = filterButton === button;
@@ -577,7 +615,14 @@ if (foodMenuContainer) {
             });
             updateMenuFilter();
         });
-    });
+    }
+
+    if (menuSearch) {
+        menuSearch.addEventListener("input", function () {
+            menuSearchTerm = menuSearch.value.trim().toLocaleLowerCase();
+            updateMenuFilter();
+        });
+    }
 
     function addItemToOrder(event) {
         const button = event.target.closest("[data-add-food-id]");
@@ -674,6 +719,7 @@ if (foodMenuContainer) {
                     ? Number(formData.get("tableNumber"))
                     : null,
                 serviceType: formData.get("serviceType"),
+                specialInstructions: formData.get("specialInstructions").trim(),
                 items: Array.from(foodCart.entries()).map(function (entry) {
                     return {
                         foodId: entry[0],
@@ -688,6 +734,7 @@ if (foodMenuContainer) {
             try {
                 const response = await fetch("/api/orders", {
                     method: "POST",
+                    credentials: "same-origin",
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify(payload)
                 });
@@ -741,7 +788,7 @@ if (foodMenuContainer) {
                     throw new Error(result.error || "Unable to check restaurant order.");
                 }
                 orderStatusResult.textContent =
-                    `${result.orderNumber} · ${result.status} · ${new Intl.NumberFormat("en").format(result.totalPrice)} ETB`;
+                    `${result.orderNumber} · ${result.status} · ${formatEtb(result.totalPrice)}`;
                 orderStatusResult.classList.add("is-success");
             } catch (error) {
                 console.error("Unable to check restaurant order:", error);
@@ -755,12 +802,16 @@ if (foodMenuContainer) {
     let drinksLoaded = false;
     let foodItems = [];
     let drinkItems = [];
+    let menuCategories = [];
     const menuErrors = [];
 
     function renderCombinedMenu() {
         if (!foodsLoaded || !drinksLoaded) return;
         const items = foodItems.concat(drinkItems);
-        renderMenuCards(items);
+        const categories = menuCategories.length
+            ? menuCategories
+            : Array.from(new Set(items.map(item => item.category)));
+        renderMenuCards(items, categories);
         if (menuErrors.length) {
             const errorMessage = document.createElement("p");
             errorMessage.className = "menu-status is-error";
@@ -773,7 +824,9 @@ if (foodMenuContainer) {
         if (!Array.isArray(items)) throw new Error(`${label} menu response was invalid.`);
         items.forEach(function (item) {
             if (!Number.isSafeInteger(item.id) || typeof item.name !== "string" ||
-                !Number.isSafeInteger(item.price) || typeof item.image !== "string" ||
+                typeof item.price !== "number" || !Number.isFinite(item.price) ||
+                Math.round(item.price * 100) <= 0 || typeof item.category !== "string" ||
+                typeof item.image !== "string" ||
                 typeof item.description !== "string") {
                 throw new Error(`${label} menu contains an invalid item.`);
             }
@@ -784,6 +837,9 @@ if (foodMenuContainer) {
     fetch("/api/food")
         .then(function (response) {
             if (!response.ok) throw new Error(`Food menu request failed (${response.status}).`);
+            if (demoPricingNotice && response.headers.get("X-Menu-Pricing-Mode") === "demo") {
+                demoPricingNotice.hidden = false;
+            }
             return readApiResponse(response);
         })
         .then(function (items) {
@@ -801,6 +857,9 @@ if (foodMenuContainer) {
     fetch("/api/drinks")
         .then(function (response) {
             if (!response.ok) throw new Error(`Drinks menu request failed (${response.status}).`);
+            if (demoPricingNotice && response.headers.get("X-Menu-Pricing-Mode") === "demo") {
+                demoPricingNotice.hidden = false;
+            }
             return readApiResponse(response);
         })
         .then(function (items) {
@@ -812,6 +871,28 @@ if (foodMenuContainer) {
         })
         .finally(function () {
             drinksLoaded = true;
+            renderCombinedMenu();
+        });
+
+    fetch("/api/menu/categories")
+        .then(function (response) {
+            if (!response.ok) throw new Error(`Menu category request failed (${response.status}).`);
+            if (demoPricingNotice && response.headers.get("X-Menu-Pricing-Mode") === "demo") {
+                demoPricingNotice.hidden = false;
+            }
+            return readApiResponse(response);
+        })
+        .then(function (categories) {
+            if (!Array.isArray(categories) || categories.some(category => typeof category !== "string")) {
+                throw new Error("Menu categories response was invalid.");
+            }
+            menuCategories = categories;
+        })
+        .catch(function (error) {
+            console.error("Unable to load restaurant menu categories:", error);
+            menuErrors.push("Menu category filters could not be loaded.");
+        })
+        .finally(function () {
             renderCombinedMenu();
         });
 
@@ -973,14 +1054,15 @@ if (bookingForm) {
         const total = Number.isSafeInteger(nightlyRate) && roomCount
             ? nightlyRate * nights * roomCount
             : null;
+        const demoLabel = demoRoomTypes.has(roomSelect.value) ? " · DEMO ONLY" : "";
         if (isAfaanOromo()) {
             staySummary.textContent = total === null
                 ? `Turtii keessan: halkan ${nights}. Tilmaama ilaaluuf baay'ina kutaalee ykn sireewwanii filadhaa.`
-                : `${roomSelect.value} · ${floorSelect.value || "Dabaala kamiyyuu"} · ${roomCount} · halkan ${nights} · Waliigala tilmaamaa: ${new Intl.NumberFormat("en").format(total)} ETB`;
+                : `${roomSelect.value} · ${floorSelect.value || "Dabaala kamiyyuu"} · ${roomCount} · halkan ${nights} · Waliigala tilmaamaa: ${new Intl.NumberFormat("en").format(total)} ETB${demoLabel}`;
         } else {
             staySummary.textContent = total === null
                 ? `Your stay: ${nights} ${nights === 1 ? "night" : "nights"}. Select rooms or beds to see the estimate.`
-                : `${roomSelect.value} · ${floorSelect.value || "Any floor"} · ${roomCount} ${roomSelect.value === "Shared Bed Space" ? (roomCount === 1 ? "bed" : "beds") : (roomCount === 1 ? "room" : "rooms")} · ${nights} ${nights === 1 ? "night" : "nights"} · Estimated total: ${new Intl.NumberFormat("en").format(total)} ETB`;
+                : `${roomSelect.value} · ${floorSelect.value || "Any floor"} · ${roomCount} ${roomSelect.value === "Shared Bed Space" ? (roomCount === 1 ? "bed" : "beds") : (roomCount === 1 ? "room" : "rooms")} · ${nights} ${nights === 1 ? "night" : "nights"} · Estimated total: ${new Intl.NumberFormat("en").format(total)} ETB${demoLabel}`;
         }
         return nights;
     }
@@ -1042,24 +1124,28 @@ if (bookingForm) {
                 throw new Error(result.error || "Unable to check room availability.");
             }
 
+            if (result.isDemoData === true) {
+                showDemoDataNotice();
+            }
+            const demoLabel = result.isDemoData === true ? " · DEMO ONLY" : "";
             if (selectedLabel) {
                 selectedLabel.textContent = result.available
                     ? isAfaanOromo()
-                        ? `Guyyaa keessaniif argama ${result.availableRooms} jira`
-                        : `${result.availableRooms} available for your dates`
+                        ? `Guyyaa keessaniif argama ${result.availableRooms} jira${demoLabel}`
+                        : `${result.availableRooms} available for your dates${demoLabel}`
                     : isAfaanOromo()
-                        ? "Guyyaa kanaaf kutaan hin jiru"
-                        : "No availability for these dates";
+                        ? `Guyyaa kanaaf kutaan hin jiru${demoLabel}`
+                        : `No availability for these dates${demoLabel}`;
             }
             if (bookingAvailability) {
                 if (isAfaanOromo()) {
                     bookingAvailability.textContent = result.available
-                        ? `Argama: ${result.availableRooms} · Filatame: ${requestedRoomCount} · Waliigala tilmaamaa: ${new Intl.NumberFormat("en").format(result.nightlyRate * nights * requestedRoomCount)} ETB`
-                        : `Guyyaa kanaaf ${result.availableRooms} qofatu jira. Baay'ina hir'isaa yookaan guyyaa biraa filadhaa.`;
+                        ? `Argama: ${result.availableRooms} · Filatame: ${requestedRoomCount} · Waliigala tilmaamaa: ${new Intl.NumberFormat("en").format(result.nightlyRate * nights * requestedRoomCount)} ETB${demoLabel}`
+                        : `Guyyaa kanaaf ${result.availableRooms} qofatu jira. Baay'ina hir'isaa yookaan guyyaa biraa filadhaa.${demoLabel}`;
                 } else {
                     bookingAvailability.textContent = result.available
-                        ? `${result.availableRooms} available · ${requestedRoomCount} selected · ${new Intl.NumberFormat("en").format(result.nightlyRate * nights * requestedRoomCount)} ETB estimated total`
-                        : `Only ${result.availableRooms} available for those dates. Reduce the number requested or select different dates.`;
+                        ? `${result.availableRooms} available · ${requestedRoomCount} selected · ${new Intl.NumberFormat("en").format(result.nightlyRate * nights * requestedRoomCount)} ETB estimated total${demoLabel}`
+                        : `Only ${result.availableRooms} available for those dates. Reduce the number requested or select different dates.${demoLabel}`;
                 }
             }
         } catch (error) {
@@ -1130,6 +1216,19 @@ if (bookingForm) {
     // =========================================
 
     bookingForm.dataset.bookingApi = "true";
+    let bookingIdempotencyKey = "";
+    function createBookingIdempotencyKey() {
+        if (window.crypto && typeof window.crypto.randomUUID === "function") {
+            return window.crypto.randomUUID();
+        }
+        return `agh-${Date.now()}-${Math.random().toString(16).slice(2, 14)}`;
+    }
+    bookingForm.addEventListener("input", function () {
+        bookingIdempotencyKey = "";
+    });
+    bookingForm.addEventListener("change", function () {
+        bookingIdempotencyKey = "";
+    });
     bookingForm.addEventListener("submit", async function (event) {
         event.preventDefault();
 
@@ -1137,6 +1236,9 @@ if (bookingForm) {
             return;
         }
 
+        if (!bookingIdempotencyKey) {
+            bookingIdempotencyKey = createBookingIdempotencyKey();
+        }
         const formData = new FormData(bookingForm);
         const payload = {
             customerName: formData.get("fullname").trim(),
@@ -1149,7 +1251,8 @@ if (bookingForm) {
             checkIn: formData.get("arrival"),
             checkOut: formData.get("departure"),
             paymentMethod: formData.get("payment"),
-            specialRequests: formData.get("requests").trim()
+            specialRequests: formData.get("requests").trim(),
+            idempotencyKey: bookingIdempotencyKey
         };
 
         submitBookingButton.disabled = true;
@@ -1161,6 +1264,7 @@ if (bookingForm) {
         try {
             const response = await fetch("/api/bookings", {
                 method: "POST",
+                credentials: "same-origin",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify(payload)
             });
@@ -1169,13 +1273,21 @@ if (bookingForm) {
                 throw new Error(result.error || "Your booking could not be completed.");
             }
 
+            bookingIdempotencyKey = "";
+
             const totalPrice = new Intl.NumberFormat("en").format(result.totalPrice);
+            if (result.isDemoData === true) {
+                showDemoDataNotice();
+            }
+            const demoNotice = result.isDemoData === true
+                ? " DEMO DATA ONLY - This is not a real hotel booking."
+                : "";
             notice.textContent = isAfaanOromo()
-                ? `Gaaffiin kireeffannaa fudhatame. Lakkoofsa ${result.bookingReference} · Mirkaneessa hoteelaa eegaa · ${result.roomType} · ${result.nights} · Waliigala ${totalPrice} ETB. Kaffaltiin eeggataa dha; kaffaltiin interneetii irratti hin raawwatamne.`
+                ? `Gaaffiin kireeffannaa fudhatame. Lakkoofsa ${result.bookingReference} · Mirkaneessa hoteelaa eegaa · ${result.roomType} · ${result.nights} · Waliigala ${totalPrice} ETB. Kaffaltiin eeggataa dha; kaffaltiin interneetii irratti hin raawwatamne.${demoNotice}`
                 : `Booking request received. Reference ${result.bookingReference} · Status: pending hotel confirmation · ${result.roomType} · ` +
                     `${result.floor || "Any floor"} · ${result.roomCount} ` +
                     `${result.roomType === "Shared Bed Space" ? (result.roomCount === 1 ? "bed" : "beds") : (result.roomCount === 1 ? "room" : "rooms")} · ` +
-                    `${result.nights} ${result.nights === 1 ? "night" : "nights"} · Total ${totalPrice} ETB. Payment is pending; no online payment was taken.`;
+                    `${result.nights} ${result.nights === 1 ? "night" : "nights"} · Total ${totalPrice} ETB. Payment is pending; no online payment was taken.${demoNotice}`;
             bookingForm.reset();
             departureInput.min = todayDate;
             updateStaySummary();
@@ -1341,8 +1453,6 @@ if (bookingStatusForm) {
 
 const reviewList = document.getElementById("reviewList");
 const reviewSummary = document.getElementById("reviewsSummary");
-const reviewForm = document.getElementById("reviewForm");
-const reviewNotice = document.getElementById("reviewNotice");
 
 async function loadGuestReviews() {
     if (!reviewList || !reviewSummary) return;
@@ -1366,7 +1476,7 @@ async function loadGuestReviews() {
             return;
         }
 
-        result.reviews.forEach(function (review) {
+        result.reviews.slice(0, 3).forEach(function (review) {
             const card = document.createElement("article");
             card.className = "review-card";
             const name = document.createElement("h3");
@@ -1382,6 +1492,18 @@ async function loadGuestReviews() {
             date.dateTime = review.createdAt;
             date.textContent = new Date(`${review.createdAt.replace(" ", "T")}Z`).toLocaleDateString();
             card.append(name, stars, text, date);
+            if (review.verifiedStay) {
+                const verified = document.createElement("p");
+                verified.className = "review-verified";
+                verified.textContent = "Verified stay";
+                card.appendChild(verified);
+            }
+            if (review.adminResponse) {
+                const response = document.createElement("p");
+                response.className = "review-response";
+                response.textContent = `Hotel response: ${review.adminResponse}`;
+                card.appendChild(response);
+            }
             reviewList.appendChild(card);
         });
         observeRevealTargets(reviewList);
@@ -1391,42 +1513,7 @@ async function loadGuestReviews() {
         reviewList.replaceChildren();
     }
 }
-
-if (reviewForm && reviewNotice) {
-    reviewForm.addEventListener("submit", async function (event) {
-        event.preventDefault();
-        if (!reviewForm.reportValidity()) return;
-        const values = new FormData(reviewForm);
-        const submitButton = reviewForm.querySelector('button[type="submit"]');
-        submitButton.disabled = true;
-        reviewNotice.className = "review-notice";
-        reviewNotice.textContent = "Submitting your review for moderation…";
-        try {
-            const response = await fetch("/api/reviews", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    guestName: values.get("guestName").trim(),
-                    rating: Number(values.get("rating")),
-                    reviewText: values.get("reviewText").trim()
-                })
-            });
-            const result = await readApiResponse(response);
-            if (!response.ok) throw new Error(result.error || "Your review could not be submitted.");
-            if (result.status !== "pending") throw new Error("Review moderation status was invalid.");
-            reviewForm.reset();
-            reviewNotice.textContent = "Thank you. Your review was received and will appear after hotel moderation.";
-            reviewNotice.classList.add("is-success");
-        } catch (error) {
-            console.error("Unable to submit guest review:", error);
-            reviewNotice.textContent = error.message || "Unable to submit your review.";
-            reviewNotice.classList.add("is-error");
-        } finally {
-            submitButton.disabled = false;
-        }
-    });
-    loadGuestReviews();
-}
+loadGuestReviews();
 
 // =============================================
 // 8. ENGLISH AND AFAAN OROMO
@@ -1445,6 +1532,7 @@ const afaanOromoTranslations = [
     ['#navlinks a[href="#restaurant-order"]', "Ajaja Nyaataa"],
     ['#navlinks a[href="#services"]', "Tajaajiloota"],
     ['#navlinks a[href="#gallery"]', "Suuraalee"],
+    ['#navlinks a[href="/reviews"]', "Yaada Keessummootaa"],
     ['#navlinks a[href="#contact"]', "Nu Quunnamaa"],
     ['#navlinks a[href="#location"]', "Bakka Keenya"],
     ['#navlinks a[href="/account"]', "Herrega Koo"],
@@ -1468,7 +1556,7 @@ const afaanOromoTranslations = [
     ['#bookingForm h3', "Odeeffannoo Kireeffannaa"],
     ['label[for="roomSearch"]', "Kutaalee barbaadaa"],
     ['.whatsapp-booking-btn + .form-note', "WhatsApp gaaffii kireeffannaa qofa bana. Kutaa hin qabsiisu; mirkaneessa hoteelaa eegaa."],
-    ['#notice + .form-note', "Gaaffiin kireeffannaa keessanii argama kutaa irratti hundaa'uun mirkanaa'ee kuufama. Kaffaltiin interneetii irratti hin raawwatamu; hoteelli kaffaltii harkaan mirkaneessa."],
+    ['#notice + .form-note', "Gaaffiin kireeffannaa keessanii argama kutaa irratti hundaa'uun mirkanaa'ee kuufama. Unka kana erguun battalumatti kaffaltii hin muru; Herrega Keessummaa keessatti Chapa tiin kaffaluu ykn nagahee ilaaluu ni dandeessu."],
     ['label[for="fullname"]', "Maqaa Guutuu *"],
     ['label[for="phone"]', "Lakkoofsa Bilbilaa *"],
     ['label[for="email"]', "Teessoo Imeelii *"],
@@ -1488,13 +1576,26 @@ const afaanOromoTranslations = [
     ['label[for="statusBookingReference"]', "Lakkoofsa kireeffannaa"],
     ['label[for="statusBookingPhone"]', "Lakkoofsa bilbilaa"],
     ['#pool .pool-content h2', "Boolii"],
-    ['#dining .section-heading h2', "Nyaataa fi Dhugaatii"],
+    ['#dining .dining-content h2', "Nyaataa fi Dhugaatii"],
+    ['#restaurantOrderTitle', "Ajaja Nyaataa Keessan"],
+    ['#orderCartTitle', "Cuunfaa Ajajaa"],
+    ['#foodOrderForm h4', "Odeeffannoo Ajaja Nyaataa"],
+    ['label[for="foodCustomerName"]', "Maqaa guutuu *"],
+    ['label[for="foodCustomerPhone"]', "Lakkoofsa bilbilaa *"],
+    ['label[for="foodServiceType"]', "Gosa tajaajilaa *"],
+    ['label[for="foodTableNumber"]', "Lakkoofsa minjaalaa *"],
+    ['label[for="foodRoomNumber"]', "Lakkoofsa kutaa keessanii *"],
+    ['label[for="foodSpecialInstructions"]', "Qajeelfama addaa (filannoo)"],
+    ['#submitFoodOrder', "Ajaja Nyaataa Ergaa"],
+    ['#orderStatusTitle', "Ajaja Nyaataa Keessan Hordofaa"],
+    ['label[for="statusOrderReference"]', "Lakkoofsa ajajaa"],
+    ['label[for="statusOrderPhone"]', "Lakkoofsa bilbilaa"],
+    ['#orderStatusForm button[type="submit"]', "Ajaja Ilaalaa"],
+    ['#services', "Tajaajiloota Keenya"],
     ['#reviewsTitle', "Yaada fi Madaallii Keessummootaa"],
-    ['#reviewForm h3', "Muuxannoo Turtii Keessanii Qoodaa"],
-    ['label[for="reviewGuestName"]', "Maqaa Keessanii"],
-    ['label[for="reviewRating"]', "Madaallii Keessanii"],
-    ['label[for="reviewText"]', "Waa'ee turtii keessanii nuuf barreessaa"],
-    ['#reviewForm button[type="submit"]', "Yaada Ergaa"],
+    ['#reviews .section-heading > p:not(.section-label)', "Muuxannoo dhugaa keessummootaa dubbisaa; turtii keessan Aderavanta keessatti taasiftan waliin qoodaa."],
+    ['#reviews .reviews-actions a:first-child', "Yaada hunda dubbisaa"],
+    ['#reviews .reviews-actions a:last-child', "Yaada keessan qoodaa"],
     ['#gallery .section-heading h2', "Suuraalee Hoteelichaa Ilaalaa"],
     ['#contact h2', "Isin Simachuuf As Jirra"],
     ['#contact .contact-content > p:not(.section-label)', "Tajaajila keessummaa, kireeffannaa fi gaaffii turtii keessanii irratti gareen keenya isin gargaaruuf qophaa'a."],
@@ -1597,8 +1698,7 @@ fetch("/api/customer/session", { credentials: "same-origin" })
             ["phone", customer.phone],
             ["email", customer.email],
             ["foodCustomerName", customer.fullName],
-            ["foodCustomerPhone", customer.phone],
-            ["reviewGuestName", customer.fullName]
+            ["foodCustomerPhone", customer.phone]
         ];
         prefillPairs.forEach(function ([id, value]) {
             const input = document.getElementById(id);
@@ -1608,6 +1708,156 @@ fetch("/api/customer/session", { credentials: "same-origin" })
         });
     })
     .catch(function () {});
+
+// =============================================
+// 9. PHASE 9 FLOATING CART, ROOM QUICK VIEW & TOASTS
+// =============================================
+
+(function initPhase9PublicExperience() {
+    const publicToastStack = document.getElementById("publicToastStack");
+    function showPublicToast(message, type = "info") {
+        if (!publicToastStack || !message) return;
+        const toast = document.createElement("div");
+        toast.className = `agh-toast is-${type}`;
+        const span = document.createElement("span");
+        span.textContent = message;
+        const closeBtn = document.createElement("button");
+        closeBtn.type = "button";
+        closeBtn.className = "agh-toast-close";
+        closeBtn.setAttribute("aria-label", "Dismiss notification");
+        closeBtn.textContent = "×";
+        closeBtn.addEventListener("click", () => toast.remove());
+        toast.append(span, closeBtn);
+        publicToastStack.appendChild(toast);
+        window.setTimeout(() => {
+            if (toast.isConnected) toast.remove();
+        }, 4200);
+    }
+
+    const floatingBar = document.getElementById("floatingCartBar");
+    const floatingCount = document.getElementById("floatingCartCount");
+    const floatingTotal = document.getElementById("floatingCartTotal");
+    const floatingLabel = document.getElementById("floatingCartLabel");
+    const floatingJump = document.getElementById("floatingCartJump");
+    const cartCountEl = document.getElementById("cartCount");
+    const orderTotalEl = document.getElementById("orderTotal");
+    const orderSectionEl = document.getElementById("restaurant-order");
+
+    function syncFloatingCart() {
+        if (!floatingBar || !cartCountEl || !orderTotalEl) return;
+        const count = Number(cartCountEl.textContent) || 0;
+        if (floatingCount) floatingCount.textContent = String(count);
+        if (floatingTotal) floatingTotal.textContent = orderTotalEl.textContent || "0 ETB";
+        const oromo = typeof isAfaanOromo === "function" && isAfaanOromo();
+        if (floatingLabel) floatingLabel.textContent = oromo ? "Ajaja Nyaataa Keessan" : "Your Restaurant Order";
+        if (floatingJump) floatingJump.textContent = oromo ? "Ajaja Ilaali" : "Review Order";
+        if (count > 0) {
+            floatingBar.hidden = false;
+            floatingBar.classList.add("is-visible");
+        } else {
+            floatingBar.classList.remove("is-visible");
+            floatingBar.hidden = true;
+        }
+    }
+
+    if (cartCountEl && orderTotalEl && typeof MutationObserver === "function") {
+        const observer = new MutationObserver(syncFloatingCart);
+        observer.observe(cartCountEl, { childList: true, characterData: true, subtree: true });
+        observer.observe(orderTotalEl, { childList: true, characterData: true, subtree: true });
+    }
+    const langToggleBtn = document.getElementById("languageToggle");
+    if (langToggleBtn) {
+        langToggleBtn.addEventListener("click", () => window.setTimeout(syncFloatingCart, 20));
+    }
+    if (floatingJump && orderSectionEl) {
+        floatingJump.addEventListener("click", () => {
+            window.setTimeout(syncFloatingCart, 100);
+        });
+    }
+    syncFloatingCart();
+
+    const foodMenuEl = document.getElementById("foodMenu");
+    if (foodMenuEl) {
+        foodMenuEl.addEventListener("click", event => {
+            const btn = event.target.closest(".add-to-order");
+            if (!btn) return;
+            const oromo = typeof isAfaanOromo === "function" && isAfaanOromo();
+            showPublicToast(
+                oromo ? "Nyaanni gara ajaja keessaniitti dabalameera." : "Added item to your restaurant order.",
+                "success"
+            );
+        });
+    }
+
+    const quickModal = document.getElementById("roomQuickViewModal");
+    const quickTitle = document.getElementById("roomQuickViewTitle");
+    const quickImg = document.getElementById("roomQuickViewImg");
+    const quickTag = document.getElementById("roomQuickViewTag");
+    const quickDesc = document.getElementById("roomQuickViewDesc");
+    const quickRate = document.getElementById("roomQuickViewRate");
+    const quickAvail = document.getElementById("roomQuickViewAvailability");
+    const quickBookBtn = document.getElementById("roomQuickViewBookBtn");
+    const quickClose = document.getElementById("roomQuickViewClose");
+    const quickDismiss = document.getElementById("roomQuickViewDismiss");
+
+    document.addEventListener("click", event => {
+        const trigger = event.target.closest("[data-room-quick-view]");
+        if (!trigger || !quickModal) return;
+        const card = trigger.closest(".room-card");
+        if (!card) return;
+        const roomName = trigger.getAttribute("data-room-quick-view") || "";
+        const img = card.querySelector("img");
+        const tag = card.querySelector(".room-tag");
+        const desc = card.querySelector(".room-info > p:not(.room-rate):not(.room-availability)");
+        const rate = card.querySelector(".room-rate");
+        const avail = card.querySelector(".room-availability");
+
+        if (quickTitle) quickTitle.textContent = card.querySelector("h3")?.textContent || roomName;
+        if (quickImg && img) {
+            quickImg.src = img.currentSrc || img.src;
+            quickImg.alt = img.alt || roomName;
+        }
+        if (quickTag) quickTag.textContent = tag?.textContent || "";
+        if (quickDesc) quickDesc.textContent = desc?.textContent || "";
+        if (quickRate) quickRate.textContent = rate?.textContent || "";
+        if (quickAvail) quickAvail.textContent = avail?.textContent || "";
+        if (quickBookBtn) quickBookBtn.setAttribute("data-room", roomName);
+
+        if (typeof quickModal.showModal === "function") {
+            quickModal.showModal();
+        } else {
+            quickModal.setAttribute("open", "");
+        }
+    });
+
+    function closeQuickView() {
+        if (!quickModal) return;
+        if (typeof quickModal.close === "function" && quickModal.open) {
+            quickModal.close();
+        } else {
+            quickModal.removeAttribute("open");
+        }
+    }
+
+    if (quickClose) quickClose.addEventListener("click", closeQuickView);
+    if (quickDismiss) quickDismiss.addEventListener("click", closeQuickView);
+    if (quickModal) {
+        quickModal.addEventListener("click", event => {
+            if (event.target === quickModal) closeQuickView();
+        });
+    }
+    if (quickBookBtn) {
+        quickBookBtn.addEventListener("click", () => {
+            const roomName = quickBookBtn.getAttribute("data-room");
+            const roomSelect = document.getElementById("room");
+            if (roomSelect && roomName) {
+                roomSelect.value = roomName;
+                roomSelect.dispatchEvent(new Event("change", { bubbles: true }));
+            }
+            closeQuickView();
+        });
+    }
+})();
 
 
 // =============================================

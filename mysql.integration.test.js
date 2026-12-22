@@ -1,7 +1,15 @@
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const { after, before, test } = require('node:test');
-const { app, createSchema, runMigrations, ensureColumn, db, chapaClient } = require('./server');
+const {
+    app,
+    createSchema,
+    runMigrations,
+    ensureColumn,
+    assertDatabaseConfiguration,
+    db,
+    chapaClient
+} = require('./server');
 
 let server;
 let baseUrl;
@@ -22,6 +30,7 @@ const originalChapaWebhookSecret = process.env.CHAPA_WEBHOOK_SECRET;
 const originalChapaFetch = chapaClient.fetch;
 
 before(async () => {
+    assertDatabaseConfiguration(process.env);
     if (!process.env.ADMIN_USERNAME) process.env.ADMIN_USERNAME = 'int-test-manager';
     if (!process.env.ADMIN_PASSWORD) process.env.ADMIN_PASSWORD = 'integration-test-password-12345';
     await createSchema();
@@ -43,6 +52,13 @@ after(async () => {
             await db.execute('DELETE FROM agh_expenses WHERE id = ?', [expenseId]);
         }
         for (const ref of createdBookingRefs) {
+            await db.execute(
+                `DELETE FROM agh_reviews
+                 WHERE booking_id IN (
+                     SELECT id FROM agh_bookings WHERE booking_reference = ?
+                 )`,
+                [ref]
+            );
             await db.execute('DELETE FROM agh_audit_logs WHERE target_id = ?', [ref]);
             await db.execute('DELETE FROM agh_bookings WHERE booking_reference = ?', [ref]);
         }
@@ -140,6 +156,143 @@ test('simultaneous duplicate email registration is prevented by MySQL UNIQUE con
 
     const [rows] = await db.execute('SELECT COUNT(*) AS count FROM agh_customers WHERE email = ?', [emailLower]);
     assert.equal(Number(rows[0].count), 1);
+});
+
+test('verified-stay reviews persist, remain private until approved, and support staff responses in MySQL', async () => {
+    const suffix = Date.now();
+    const email = `review.integration.${suffix}@example.com`;
+    const bookingReference = `AGH-RV${suffix}`;
+    createdEmails.push(email);
+    createdBookingRefs.push(bookingReference);
+
+    const registration = await postJson('/api/customer/register', {
+        fullName: 'Review Integration Guest',
+        email,
+        phone: '+251 911 800 099',
+        password: 'review-integration-pass'
+    });
+    assert.equal(registration.status, 201);
+    const customer = (await registration.json()).customer;
+    const customerCookie = registration.headers.get('set-cookie').split(';')[0];
+
+    const [roomTypes] = await db.execute(
+        'SELECT room_type FROM agh_room_types ORDER BY room_type LIMIT 1'
+    );
+    assert.ok(roomTypes.length, 'integration database must have a room type for booking references');
+    const [bookingResult] = await db.execute(
+        `INSERT INTO agh_bookings
+            (booking_reference, customer_name, phone, email, room_type, assigned_floor,
+             guests, room_count, check_in, check_out, nights, nightly_rate, total_price,
+             payment_method, payment_status, status)
+         VALUES (?, ?, ?, ?, ?, 'First Floor', 1, 1,
+                 DATE_SUB(CURRENT_DATE(), INTERVAL 2 DAY),
+                 DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY),
+                 1, 1000, 1000, 'Test', 'paid', 'checked_out')`,
+        [
+            bookingReference,
+            customer.fullName,
+            customer.phone,
+            email,
+            roomTypes[0].room_type
+        ]
+    );
+    await db.execute(
+        'INSERT INTO agh_customer_bookings (customer_id, booking_id) VALUES (?, ?)',
+        [customer.id, bookingResult.insertId]
+    );
+
+    const denied = await postJson('/api/customer/reviews', {
+        bookingId: bookingResult.insertId,
+        rating: 5,
+        cleanlinessRating: 4,
+        serviceRating: 5,
+        foodRating: 4,
+        reviewText: 'A very pleasant stay.'
+    });
+    assert.equal(denied.status, 401);
+
+    const eligible = await fetch(`${baseUrl}/api/customer/reviews/eligible-bookings`, {
+        headers: { Cookie: customerCookie }
+    });
+    assert.equal(eligible.status, 200);
+    assert.equal((await eligible.json())[0].id, bookingResult.insertId);
+
+    const reviewText = 'Comfortable room; <script>alert("review")</script> and helpful staff.';
+    const submitted = await postJson('/api/customer/reviews', {
+        bookingId: bookingResult.insertId,
+        rating: 5,
+        cleanlinessRating: 4,
+        serviceRating: 5,
+        foodRating: 3,
+        reviewText,
+        status: 'published',
+        customerId: 999999
+    }, customerCookie);
+    assert.equal(submitted.status, 201);
+    assert.deepEqual(await submitted.json(), { status: 'pending' });
+
+    const [reviewRows] = await db.execute(
+        'SELECT id, customer_id AS customerId, booking_id AS bookingId, status FROM agh_reviews WHERE booking_id = ?',
+        [bookingResult.insertId]
+    );
+    assert.equal(reviewRows.length, 1);
+    assert.equal(Number(reviewRows[0].customerId), customer.id);
+    assert.equal(Number(reviewRows[0].bookingId), bookingResult.insertId);
+    assert.equal(reviewRows[0].status, 'pending');
+    const reviewId = Number(reviewRows[0].id);
+
+    const customerReviews = await fetch(`${baseUrl}/api/customer/reviews`, {
+        headers: { Cookie: customerCookie }
+    });
+    assert.equal((await customerReviews.json())[0].reviewText, reviewText);
+
+    const managerLogin = await postJson('/api/admin/login', {
+        username: process.env.ADMIN_USERNAME,
+        password: process.env.ADMIN_PASSWORD
+    });
+    assert.equal(managerLogin.status, 200);
+    const managerCookie = managerLogin.headers.get('set-cookie').split(';')[0];
+    const adminReviews = await fetch(`${baseUrl}/api/admin/reviews`, {
+        headers: { Cookie: managerCookie }
+    });
+    assert.equal(adminReviews.status, 200);
+    assert.ok((await adminReviews.json()).some(review => review.id === reviewId && review.verifiedStay));
+
+    const analytics = await fetch(`${baseUrl}/api/admin/reviews/analytics`, {
+        headers: { Cookie: managerCookie }
+    });
+    const analyticsResult = await analytics.json();
+    assert.ok(analyticsResult.reviewCount >= 1);
+    assert.ok(analyticsResult.averageRatings.overall >= 1);
+
+    const responseText = 'Thank you for sharing your experience.';
+    const moderation = await fetch(`${baseUrl}/api/admin/reviews/${reviewId}`, {
+        method: 'PATCH',
+        headers: { Cookie: managerCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'published', adminResponse: responseText })
+    });
+    assert.equal(moderation.status, 200);
+
+    const publicReviews = await fetch(`${baseUrl}/api/reviews`);
+    const published = (await publicReviews.json()).reviews.find(review => review.reviewText === reviewText);
+    assert.ok(published);
+    assert.equal(published.guestName, 'Verified guest');
+    assert.equal(published.adminResponse, responseText);
+    assert.equal(published.verifiedStay, true);
+
+    const duplicate = await postJson('/api/customer/reviews', {
+        bookingId: bookingResult.insertId,
+        rating: 5,
+        cleanlinessRating: 4,
+        serviceRating: 5,
+        foodRating: 3,
+        reviewText
+    }, customerCookie);
+    assert.equal(duplicate.status, 409);
+
+    const source = require('node:fs').readFileSync(require.resolve('./reviews.js'), 'utf8');
+    assert.match(source, /textContent/);
+    assert.doesNotMatch(source, /\.innerHTML\s*=/);
 });
 
 test('concurrent bookings, cross-customer isolation, cancellation release, and housekeeping work end-to-end in MySQL', async () => {
@@ -978,4 +1131,1075 @@ test('Phase 5.2 maintenance offline hold, booking exclusion, housekeeping restor
         headers: { Cookie: adminCookie }
     })).json();
     assert.ok(finReport.expensesByCategory.some(c => c.category === 'Maintenance' && c.total >= 1350));
+});
+
+test('Phase 7 regression: idempotent booking submission and direct admin cancellation closing pending requests work in MySQL', async () => {
+    const adminLogin = await postJson('/api/admin/login', {
+        username: process.env.ADMIN_USERNAME,
+        password: process.env.ADMIN_PASSWORD
+    });
+    assert.equal(adminLogin.status, 200);
+    const adminCookie = adminLogin.headers.get('set-cookie').split(';')[0];
+
+    const suffix = String(Date.now()).slice(-6);
+    const guestEmail = `phase7.guest.${suffix}@example.com`;
+    const roomNum = `P7-${suffix}`;
+    createdEmails.push(guestEmail);
+    createdRoomNumbers.push(roomNum);
+
+    const createRoom = await postJson('/api/admin/room-units', {
+        roomNumber: roomNum,
+        roomType: 'Shared Bed Space',
+        floor: 'Fourth Floor',
+        housekeepingStatus: 'clean',
+        active: true
+    }, adminCookie);
+    assert.equal(createRoom.status, 201);
+
+    const reg = await postJson('/api/customer/register', {
+        fullName: 'Phase Seven Guest',
+        email: guestEmail,
+        phone: '+251 911 222 333',
+        password: 'phase7-password-123'
+    });
+    assert.equal(reg.status, 201);
+    const customerCookie = reg.headers.get('set-cookie').split(';')[0];
+
+    const dateParts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Africa/Addis_Ababa',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+    }).formatToParts(new Date()).map(part => [part.type, part.value]));
+    const today = `${dateParts.year}-${dateParts.month}-${dateParts.day}`;
+    const futureStart = new Date(Date.parse(`${today}T00:00:00Z`) + 20 * 86400000).toISOString().slice(0, 10);
+    const futureEnd = new Date(Date.parse(`${today}T00:00:00Z`) + 22 * 86400000).toISOString().slice(0, 10);
+
+    const key = crypto.randomUUID();
+    const bookingBody = {
+        customerName: 'Phase Seven Guest',
+        phone: '+251 911 222 333',
+        email: guestEmail,
+        roomType: 'Shared Bed Space',
+        floor: 'Fourth Floor',
+        guests: 1,
+        roomCount: 1,
+        checkIn: futureStart,
+        checkOut: futureEnd,
+        paymentMethod: 'Chapa',
+        specialRequests: '',
+        idempotencyKey: key
+    };
+
+    const firstBook = await postJson('/api/bookings', bookingBody, customerCookie);
+    assert.equal(firstBook.status, 201);
+    const booked = await firstBook.json();
+    createdBookingRefs.push(booked.bookingReference);
+
+    const replayBook = await postJson('/api/bookings', bookingBody, customerCookie);
+    assert.equal(replayBook.status, 200);
+    const replayed = await replayBook.json();
+    assert.equal(replayed.duplicate, true);
+    assert.equal(replayed.bookingReference, booked.bookingReference);
+
+    const cancelReq = await postJson(
+        `/api/customer/bookings/${booked.bookingReference}/cancel`,
+        { reason: 'Testing direct admin cancel sync' },
+        customerCookie
+    );
+    assert.equal(cancelReq.status, 201);
+
+    const directCancel = await fetch(`${baseUrl}/api/admin/bookings/${booked.bookingReference}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ status: 'cancelled', paymentStatus: 'pending' })
+    });
+    assert.equal(directCancel.status, 200);
+
+    const pendingReqs = await (await fetch(`${baseUrl}/api/admin/cancellation-requests`, {
+        headers: { Cookie: adminCookie }
+    })).json();
+    assert.equal(pendingReqs.some(r => r.bookingReference === booked.bookingReference), false);
+});
+
+test('Phase 8.1 migration and centralized overview analytics work end-to-end in MySQL', async () => {
+    const adminLogin = await postJson('/api/admin/login', {
+        username: process.env.ADMIN_USERNAME,
+        password: process.env.ADMIN_PASSWORD
+    });
+    assert.equal(adminLogin.status, 200);
+    const adminCookie = adminLogin.headers.get('set-cookie').split(';')[0];
+
+    const [migRows] = await db.execute(
+        "SELECT version FROM agh_schema_migrations WHERE version = '20261206_007_phase8_integration'"
+    );
+    assert.equal(migRows.length, 1);
+
+    const [notifTables] = await db.execute(
+        `SELECT table_name FROM information_schema.tables
+         WHERE table_schema = DATABASE() AND table_name = 'agh_notifications'`
+    );
+    assert.equal(notifTables.length, 1);
+
+    const [orderCols] = await db.execute(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_schema = DATABASE() AND table_name = 'agh_restaurant_orders' AND column_name = 'booking_id'`
+    );
+    assert.equal(orderCols.length, 1);
+
+    const [payCols] = await db.execute(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_schema = DATABASE() AND table_name = 'agh_payments'
+           AND column_name IN ('income_category', 'income_title')`
+    );
+    assert.equal(payCols.length, 2);
+
+    const overviewRes = await fetch(`${baseUrl}/api/admin/overview`, {
+        headers: { Cookie: adminCookie }
+    });
+    assert.equal(overviewRes.status, 200);
+    const overview = await overviewRes.json();
+    assert.equal(typeof overview.totalBookings, 'number');
+    assert.equal(typeof overview.availableRooms, 'number');
+    assert.equal(typeof overview.occupiedRooms, 'number');
+    assert.equal(typeof overview.totalCustomers, 'number');
+    assert.equal(typeof overview.totalOrders, 'number');
+    assert.ok(overview.revenueSummary && typeof overview.revenueSummary.totalNetRevenue === 'number');
+    assert.ok(overview.expenseSummary && typeof overview.expenseSummary.totalExpenses === 'number');
+    assert.ok(overview.profitSummary && typeof overview.profitSummary.totalNetProfit === 'number');
+    assert.ok(Array.isArray(overview.recentActivities));
+
+    const suffix = String(Date.now()).slice(-5);
+    const recUsername = `p8rec.${suffix}`;
+    createdStaffUsernames.push(recUsername);
+    const createRec = await postJson('/api/admin/staff', {
+        username: recUsername,
+        fullName: 'Phase 8 Receptionist',
+        role: 'reception',
+        password: 'p8-reception-password-123'
+    }, adminCookie);
+    assert.equal(createRec.status, 201);
+
+    const recLogin = await postJson('/api/admin/login', {
+        username: recUsername,
+        password: 'p8-reception-password-123'
+    });
+    assert.equal(recLogin.status, 200);
+    const recCookie = recLogin.headers.get('set-cookie').split(';')[0];
+
+    const recOverviewRes = await fetch(`${baseUrl}/api/admin/overview`, {
+        headers: { Cookie: recCookie }
+    });
+    assert.equal(recOverviewRes.status, 200);
+    const recOverview = await recOverviewRes.json();
+    assert.equal(recOverview.revenueSummary, null);
+    assert.equal(recOverview.expenseSummary, null);
+    assert.equal(recOverview.profitSummary, null);
+});
+
+test('Phase 8.2 booking filters, availability calendar, and customer management work end-to-end in MySQL', async () => {
+    const adminLogin = await postJson('/api/admin/login', {
+        username: process.env.ADMIN_USERNAME,
+        password: process.env.ADMIN_PASSWORD
+    });
+    assert.equal(adminLogin.status, 200);
+    const adminCookie = adminLogin.headers.get('set-cookie').split(';')[0];
+
+    const suffix = String(Date.now()).slice(-6);
+    const cleanRoomNum = `P82C-${suffix}`;
+    const maintRoomNum = `P82M-${suffix}`;
+    createdRoomNumbers.push(cleanRoomNum, maintRoomNum);
+
+    const dateParts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Africa/Addis_Ababa',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+    }).formatToParts(new Date()).map(part => [part.type, part.value]));
+    const today = `${dateParts.year}-${dateParts.month}-${dateParts.day}`;
+    const d1 = new Date(Date.parse(`${today}T00:00:00Z`) + 60 * 86400000).toISOString().slice(0, 10);
+    const d2 = new Date(Date.parse(`${today}T00:00:00Z`) + 61 * 86400000).toISOString().slice(0, 10);
+    const d3 = new Date(Date.parse(`${today}T00:00:00Z`) + 62 * 86400000).toISOString().slice(0, 10);
+
+    const calInitial = await (await fetch(
+        `${baseUrl}/api/admin/rooms/availability-calendar?from=${d1}&to=${d3}&roomType=Shared%20Bed%20Space`,
+        { headers: { Cookie: adminCookie } }
+    )).json();
+    const sbsInitial = calInitial.roomTypes.find(r => r.roomType === 'Shared Bed Space');
+    assert.ok(sbsInitial);
+    const initialMaint = sbsInitial.maintenanceOrInactiveUnits;
+    const initialFloor4Day1 = sbsInitial.days[0].floors.find(f => f.floor === 'Fourth Floor') || { totalUnits: 0, bookedUnits: 0, availableUnits: 0 };
+    const initialFloor4Day2 = sbsInitial.days[1].floors.find(f => f.floor === 'Fourth Floor') || { totalUnits: 0, bookedUnits: 0, availableUnits: 0 };
+
+    const createClean = await postJson('/api/admin/room-units', {
+        roomNumber: cleanRoomNum,
+        roomType: 'Shared Bed Space',
+        floor: 'Fourth Floor',
+        housekeepingStatus: 'clean',
+        active: true
+    }, adminCookie);
+    assert.equal(createClean.status, 201);
+
+    const createMaint = await postJson('/api/admin/room-units', {
+        roomNumber: maintRoomNum,
+        roomType: 'Shared Bed Space',
+        floor: 'Fourth Floor',
+        housekeepingStatus: 'maintenance',
+        active: true
+    }, adminCookie);
+    assert.equal(createMaint.status, 201);
+
+    const customerEmail = `p82-customer-${suffix}@example.com`;
+    createdEmails.push(customerEmail);
+    const registerRes = await postJson('/api/customer/register', {
+        fullName: 'Phase82 Guest',
+        email: customerEmail,
+        phone: '0911882233',
+        password: 'p82-customer-pass-123'
+    });
+    assert.equal(registerRes.status, 201);
+    const registered = await registerRes.json();
+    const customerId = registered.customer.id;
+    const customerCookie = registerRes.headers.get('set-cookie').split(';')[0];
+
+    const calBefore = await (await fetch(
+        `${baseUrl}/api/admin/rooms/availability-calendar?from=${d1}&to=${d3}&roomType=Shared%20Bed%20Space`,
+        { headers: { Cookie: adminCookie } }
+    )).json();
+    const sbsBefore = calBefore.roomTypes.find(r => r.roomType === 'Shared Bed Space');
+    assert.ok(sbsBefore);
+    assert.equal(sbsBefore.maintenanceOrInactiveUnits, initialMaint + 1);
+    const day1Floor4Before = sbsBefore.days[0].floors.find(f => f.floor === 'Fourth Floor');
+    assert.equal(day1Floor4Before.totalUnits, initialFloor4Day1.totalUnits + 1);
+    assert.equal(day1Floor4Before.availableUnits, initialFloor4Day1.availableUnits + 1);
+
+    // Booking 1: active pending booking on Fourth Floor (d1 -> d2)
+    const b1Res = await postJson('/api/bookings', {
+        customerName: 'Phase82 Guest',
+        phone: '0911882233',
+        email: customerEmail,
+        roomType: 'Shared Bed Space',
+        floor: 'Fourth Floor',
+        guests: 1,
+        roomCount: 1,
+        checkIn: d1,
+        checkOut: d2,
+        paymentMethod: 'Cash at hotel',
+        specialRequests: ''
+    }, customerCookie);
+    assert.equal(b1Res.status, 201);
+    const b1 = await b1Res.json();
+    createdBookingRefs.push(b1.bookingReference);
+
+    // Booking 2: book (d2 -> d3) then cancel it so calendar excludes cancelled bookings
+    const b2Res = await postJson('/api/bookings', {
+        customerName: 'Phase82 Guest',
+        phone: '0911882233',
+        email: customerEmail,
+        roomType: 'Shared Bed Space',
+        floor: 'Fourth Floor',
+        guests: 1,
+        roomCount: 1,
+        checkIn: d2,
+        checkOut: d3,
+        paymentMethod: 'Cash at hotel',
+        specialRequests: ''
+    }, customerCookie);
+    assert.equal(b2Res.status, 201);
+    const b2 = await b2Res.json();
+    createdBookingRefs.push(b2.bookingReference);
+
+    const cancelB2 = await fetch(`${baseUrl}/api/admin/bookings/${b2.bookingReference}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ status: 'cancelled', paymentStatus: 'pending' })
+    });
+    assert.equal(cancelB2.status, 200);
+
+    // Calendar checks: d1 reflects +1 booked / -1 available, d2 remains unbooked by b2 because cancelled
+    const calAfter = await (await fetch(
+        `${baseUrl}/api/admin/rooms/availability-calendar?from=${d1}&to=${d3}&roomType=Shared%20Bed%20Space`,
+        { headers: { Cookie: adminCookie } }
+    )).json();
+    const sbsAfter = calAfter.roomTypes.find(r => r.roomType === 'Shared Bed Space');
+    const floor4Day1 = sbsAfter.days[0].floors.find(f => f.floor === 'Fourth Floor');
+    const floor4Day2 = sbsAfter.days[1].floors.find(f => f.floor === 'Fourth Floor');
+    assert.equal(floor4Day1.bookedUnits, initialFloor4Day1.bookedUnits + 1);
+    assert.equal(floor4Day1.availableUnits, day1Floor4Before.availableUnits - 1);
+    assert.equal(floor4Day2.bookedUnits, initialFloor4Day2.bookedUnits);
+    assert.equal(floor4Day2.availableUnits, initialFloor4Day2.availableUnits + 1);
+
+    // Filtered bookings search finds b1 and excludes cancelled b2
+    const filteredBookings = await (await fetch(
+        `${baseUrl}/api/admin/bookings?search=${encodeURIComponent(customerEmail)}&status=pending&roomType=Shared%20Bed%20Space&from=${d1}&to=${d2}`,
+        { headers: { Cookie: adminCookie } }
+    )).json();
+    assert.equal(filteredBookings.length, 1);
+    assert.equal(filteredBookings[0].bookingReference, b1.bookingReference);
+
+    // Customer directory & activity detail (never exposes password_hash)
+    const custList = await (await fetch(
+        `${baseUrl}/api/admin/customers?search=${encodeURIComponent(customerEmail)}`,
+        { headers: { Cookie: adminCookie } }
+    )).json();
+    assert.equal(custList.length, 1);
+    assert.equal(custList[0].id, customerId);
+    assert.equal(custList[0].bookingCount, 2);
+    assert.equal(custList[0].passwordHash, undefined);
+    assert.equal(custList[0].password_hash, undefined);
+
+    const custDetail = await (await fetch(
+        `${baseUrl}/api/admin/customers/${customerId}`,
+        { headers: { Cookie: adminCookie } }
+    )).json();
+    assert.equal(custDetail.customer.email, customerEmail);
+    assert.equal(custDetail.customer.passwordHash, undefined);
+    assert.equal(custDetail.customer.password_hash, undefined);
+    assert.equal(custDetail.bookings.length, 2);
+
+    // Deactivating customer immediately invalidates active session and prevents re-login
+    try {
+        const deactRes = await fetch(`${baseUrl}/api/admin/customers/${customerId}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+            body: JSON.stringify({ active: false })
+        });
+        assert.equal(deactRes.status, 200);
+
+        const sessionAfter = await (await fetch(`${baseUrl}/api/customer/session`, {
+            headers: { Cookie: customerCookie }
+        })).json();
+        assert.equal(sessionAfter.authenticated, false);
+
+        const bookingsAfter = await fetch(`${baseUrl}/api/customer/bookings`, {
+            headers: { Cookie: customerCookie }
+        });
+        assert.equal(bookingsAfter.status, 401);
+
+        const reloginAfter = await postJson('/api/customer/login', {
+            email: customerEmail,
+            password: 'p82-customer-pass-123'
+        });
+        assert.equal(reloginAfter.status, 401);
+    } finally {
+        await db.execute("DELETE FROM agh_audit_logs WHERE target_type = 'customer' AND target_id = ?", [String(customerId)]);
+    }
+});
+
+test('Phase 8.3 migration, operations check-in/out, room status board, inspections, and FK/rollback integrity work in MySQL', async () => {
+    const adminLogin = await postJson('/api/admin/login', {
+        username: process.env.ADMIN_USERNAME,
+        password: process.env.ADMIN_PASSWORD
+    });
+    assert.equal(adminLogin.status, 200);
+    const adminCookie = adminLogin.headers.get('set-cookie').split(';')[0];
+
+    // 1. Verify Phase 8.3 migration tables and columns in hotel_reservation_dev
+    const [migRows] = await db.execute(
+        "SELECT version FROM agh_schema_migrations WHERE version = '20261206_008_phase8_operations'"
+    );
+    assert.equal(migRows.length, 1);
+
+    const [opTables] = await db.execute(
+        `SELECT table_name FROM information_schema.tables
+         WHERE table_schema = DATABASE()
+           AND table_name IN ('agh_room_status_history', 'agh_room_inspections')`
+    );
+    assert.equal(opTables.length, 2);
+
+    // Verify foreign key enforcement on agh_room_status_history and agh_room_inspections
+    await assert.rejects(
+        db.execute(
+            `INSERT INTO agh_room_status_history
+                (room_id, source_module, next_operational_status, next_housekeeping_status)
+             VALUES (999999999, 'test', 'available', 'clean')`
+        )
+    );
+    await assert.rejects(
+        db.execute(
+            `INSERT INTO agh_room_inspections
+                (room_id, result, inspector_username)
+             VALUES (999999999, 'passed', 'tester')`
+        )
+    );
+
+    const suffix = String(Date.now()).slice(-6);
+    const roomNum = `P83-${suffix}`;
+    createdRoomNumbers.push(roomNum);
+    const createRoom = await postJson('/api/admin/room-units', {
+        roomNumber: roomNum,
+        roomType: 'Shared Bed Space',
+        floor: 'Second Floor',
+        housekeepingStatus: 'clean',
+        active: true
+    }, adminCookie);
+    assert.equal(createRoom.status, 201);
+    const roomId = (await createRoom.json()).id;
+
+    const dateParts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Africa/Addis_Ababa',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+    }).formatToParts(new Date()).map(part => [part.type, part.value]));
+    const today = `${dateParts.year}-${dateParts.month}-${dateParts.day}`;
+    const tomorrow = new Date(Date.parse(`${today}T00:00:00Z`) + 86400000).toISOString().slice(0, 10);
+
+    // 2. Create confirmed booking for today via walk-in desk (unpaid pending balance)
+    const walkinRes = await postJson('/api/admin/bookings', {
+        customerName: 'Phase 8.3 Operations Guest',
+        phone: '0911778899',
+        email: `p83-${suffix}@example.com`,
+        roomType: 'Shared Bed Space',
+        floor: 'Second Floor',
+        guests: 1,
+        roomCount: 1,
+        checkIn: today,
+        checkOut: tomorrow,
+        paymentMethod: 'Cash at hotel',
+        paymentStatus: 'pending',
+        status: 'confirmed'
+    }, adminCookie);
+    assert.equal(walkinRes.status, 201);
+    const bookingRef = (await walkinRes.json()).bookingReference;
+    createdBookingRefs.push(bookingRef);
+
+    // Put room out_of_service first and confirm check-in transaction rejects and rolls back cleanly
+    const oosRes = await fetch(`${baseUrl}/api/admin/operations/rooms/${roomId}/status`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ housekeepingStatus: 'out_of_service', notes: 'Temp deep check' })
+    });
+    assert.equal(oosRes.status, 200);
+
+    const oosCheckIn = await postJson(`/api/admin/operations/check-in/${bookingRef}`, {
+        roomNumbers: [roomNum]
+    }, adminCookie);
+    assert.equal(oosCheckIn.status, 409);
+
+    // Return room to clean so check-in succeeds
+    const cleanRes = await fetch(`${baseUrl}/api/admin/operations/rooms/${roomId}/status`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ housekeepingStatus: 'clean', notes: 'Returned to service' })
+    });
+    assert.equal(cleanRes.status, 200);
+
+    // 3. Check-in guest via Operations API and verify live dashboard KPIs & room board
+    const checkInRes = await postJson(`/api/admin/operations/check-in/${bookingRef}`, {
+        roomNumbers: [roomNum],
+        notes: 'Early desk check-in'
+    }, adminCookie);
+    assert.equal(checkInRes.status, 200);
+    const ciJson = await checkInRes.json();
+    assert.equal(ciJson.status, 'checked_in');
+    assert.equal(ciJson.checkedInBy, process.env.ADMIN_USERNAME);
+
+    const dupCheckInRes = await postJson(`/api/admin/operations/check-in/${bookingRef}`, {
+        roomNumbers: [roomNum]
+    }, adminCookie);
+    assert.equal(dupCheckInRes.status, 409);
+
+    const dashAfterCheckIn = await (await fetch(`${baseUrl}/api/admin/operations/dashboard`, {
+        headers: { Cookie: adminCookie }
+    })).json();
+    const boardRoom = dashAfterCheckIn.rooms.find(r => r.roomNumber === roomNum);
+    assert.equal(boardRoom.operationalStatus, 'occupied');
+    assert.equal(boardRoom.housekeepingStatus, 'clean');
+    assert.equal(boardRoom.occupiedByReference, bookingRef);
+    assert.ok(dashAfterCheckIn.kpis.occupiedRooms >= 1);
+
+    // 4. Check-out guest with unpaid balance -> preserves paymentStatus='pending', marks room dirty, logs history
+    const checkOutRes = await postJson(`/api/admin/operations/check-out/${bookingRef}`, {
+        confirmOutstandingBalance: true,
+        notes: 'Checked out at desk'
+    }, adminCookie);
+    assert.equal(checkOutRes.status, 200);
+    const coJson = await checkOutRes.json();
+    assert.equal(coJson.status, 'checked_out');
+    assert.equal(coJson.paymentStatus, 'pending');
+    assert.ok(coJson.settlement.bookingBalanceDue > 0);
+    assert.equal(coJson.checkedOutBy, process.env.ADMIN_USERNAME);
+
+    const dupCheckOutRes = await postJson(`/api/admin/operations/check-out/${bookingRef}`, {
+        confirmOutstandingBalance: true
+    }, adminCookie);
+    assert.equal(dupCheckOutRes.status, 409);
+
+    // 5. Inspection workflow (failed -> dirty, passed -> clean) & room status history verification
+    const failInspRes = await postJson('/api/admin/housekeeping/inspections', {
+        roomId,
+        result: 'failed',
+        score: 2,
+        notes: 'Needs re-vacuuming'
+    }, adminCookie);
+    assert.equal(failInspRes.status, 201);
+    assert.equal((await failInspRes.json()).housekeepingStatus, 'dirty');
+
+    const passInspRes = await postJson('/api/admin/housekeeping/inspections', {
+        roomId,
+        result: 'passed',
+        score: 5,
+        notes: 'Passed quality check'
+    }, adminCookie);
+    assert.equal(passInspRes.status, 201);
+    assert.equal((await passInspRes.json()).housekeepingStatus, 'clean');
+
+    const historyRows = await (await fetch(`${baseUrl}/api/admin/operations/room-status-history?roomId=${roomId}`, {
+        headers: { Cookie: adminCookie }
+    })).json();
+    assert.ok(historyRows.some(h => h.sourceModule === 'check_in' && h.nextOperationalStatus === 'occupied'));
+    assert.ok(historyRows.some(h => h.sourceModule === 'check_out' && h.nextOperationalStatus === 'cleaning'));
+    assert.ok(historyRows.some(h => h.sourceModule === 'inspection' && h.nextHousekeepingStatus === 'clean'));
+
+    await db.execute("DELETE FROM agh_audit_logs WHERE target_id = ?", [roomNum]);
+});
+
+test('Phase 8.4 migration, other income, unified ledger, accountant RBAC, supplier AP & low-stock integration work end-to-end in MySQL', async () => {
+    const adminLogin = await postJson('/api/admin/login', {
+        username: process.env.ADMIN_USERNAME,
+        password: process.env.ADMIN_PASSWORD
+    });
+    assert.equal(adminLogin.status, 200);
+    const adminCookie = adminLogin.headers.get('set-cookie').split(';')[0];
+
+    const [migRows] = await db.execute(
+        "SELECT version FROM agh_schema_migrations WHERE version = '20261206_009_phase8_finance_integration'"
+    );
+    assert.equal(migRows.length, 1);
+
+    const suffix = String(Date.now()).slice(-6);
+    const acctUsername = `p84acct.${suffix}`;
+    createdStaffUsernames.push(acctUsername);
+    const createAcct = await postJson('/api/admin/staff', {
+        username: acctUsername,
+        fullName: 'Phase 8.4 Accountant',
+        role: 'accountant',
+        password: 'p84-accountant-pass-123'
+    }, adminCookie);
+    assert.equal(createAcct.status, 201);
+
+    const acctLogin = await postJson('/api/admin/login', {
+        username: acctUsername,
+        password: 'p84-accountant-pass-123'
+    });
+    assert.equal(acctLogin.status, 200);
+    const acctCookie = acctLogin.headers.get('set-cookie').split(';')[0];
+
+    const dateParts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Africa/Addis_Ababa',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+    }).formatToParts(new Date()).map(part => [part.type, part.value]));
+    const today = `${dateParts.year}-${dateParts.month}-${dateParts.day}`;
+
+    // Baseline summary before creating test financial entries
+    const beforeSummary = await (await fetch(
+        `${baseUrl}/api/admin/finance/summary?from=${today}&to=${today}`,
+        { headers: { Cookie: acctCookie } }
+    )).json();
+    assert.ok(beforeSummary && beforeSummary.profitAndLoss);
+
+    let createdOtherPaymentId = null;
+    let createdExpenseId = null;
+    let createdSupplierPaymentId = null;
+    let createdSupplierInvoiceId = null;
+    let createdSupplierId = null;
+    let createdItemId = null;
+    let createdCategoryId = null;
+    const otherReceiptPrefix = `P84-EVENT-${suffix}`;
+
+    try {
+        // 1. Accountant records Other Income idempotently
+        const otherIdemKey = `p84-other-${suffix}`;
+        const otherBody = {
+            incomeCategory: 'Event & Banquet',
+            incomeTitle: `Seminar Hall ${suffix}`,
+            method: 'Bank transfer',
+            amount: 4500,
+            paidAt: today,
+            referenceCode: otherReceiptPrefix,
+            notes: 'Integration verification',
+            idempotencyKey: otherIdemKey
+        };
+        const otherRes = await postJson('/api/admin/finance/other-income', otherBody, acctCookie);
+        assert.equal(otherRes.status, 201);
+        const otherJson = await otherRes.json();
+        createdOtherPaymentId = otherJson.id;
+
+        const otherReplay = await postJson('/api/admin/finance/other-income', otherBody, acctCookie);
+        assert.equal(otherReplay.status, 200);
+        assert.equal((await otherReplay.json()).duplicate, true);
+
+        const otherConflict = await postJson('/api/admin/finance/other-income', { ...otherBody, amount: 9999 }, acctCookie);
+        assert.equal(otherConflict.status, 409);
+
+        // 2. Accountant records Operating Expense idempotently (but cannot delete expenses)
+        const expIdemKey = `p84-exp-${suffix}`;
+        const expBody = {
+            category: 'Utilities',
+            title: `Phase84 Utility ${suffix}`,
+            amount: 1200,
+            expenseDate: today,
+            notes: 'Power testing',
+            idempotencyKey: expIdemKey
+        };
+        const expRes = await postJson('/api/admin/expenses', expBody, acctCookie);
+        assert.equal(expRes.status, 201);
+        createdExpenseId = (await expRes.json()).id;
+
+        const expReplay = await postJson('/api/admin/expenses', expBody, acctCookie);
+        assert.equal(expReplay.status, 200);
+        assert.equal((await expReplay.json()).duplicate, true);
+
+        const acctDeleteDenied = await fetch(`${baseUrl}/api/admin/expenses/${createdExpenseId}`, {
+            method: 'DELETE',
+            headers: { Cookie: acctCookie }
+        });
+        assert.equal(acctDeleteDenied.status, 403);
+
+        // 3. Supplier, Low-Stock Item/Alert, Supplier Invoice & Payment integration
+        const supRes = await postJson('/api/admin/suppliers', {
+            companyName: `Phase84 Supplier ${suffix}`,
+            contactPerson: 'Dawit',
+            phone: '0911223344',
+            email: `sup84-${suffix}@example.com`,
+            supplierCategory: 'Housekeeping'
+        }, adminCookie);
+        assert.equal(supRes.status, 201);
+        createdSupplierId = (await supRes.json()).id;
+
+        const catRes = await postJson('/api/admin/inventory/categories', {
+            name: `P84Cat-${suffix}`,
+            description: 'Phase 8.4 Test Category'
+        }, adminCookie);
+        assert.equal(catRes.status, 201);
+        createdCategoryId = (await catRes.json()).id;
+
+        const itemRes = await postJson('/api/admin/inventory/items', {
+            name: `P84 Soap ${suffix}`,
+            sku: `P84-SKU-${suffix}`,
+            categoryId: createdCategoryId,
+            unitOfMeasure: 'box',
+            minimumStock: 10,
+            unitCost: 200,
+            preferredSupplierId: createdSupplierId
+        }, adminCookie);
+        assert.equal(itemRes.status, 201);
+        createdItemId = (await itemRes.json()).id;
+
+        const stockInRes = await postJson('/api/admin/inventory/stock-in', {
+            itemId: createdItemId,
+            quantity: 4,
+            unitCost: 200,
+            transactionType: 'opening_stock',
+            referenceNumber: `OPEN-${suffix}`,
+            idempotencyKey: crypto.randomUUID()
+        }, adminCookie);
+        assert.equal(stockInRes.status, 201);
+
+        const invRes = await postJson('/api/admin/supplier-invoices', {
+            supplierId: createdSupplierId,
+            invoiceNumber: `INV84-${suffix}`,
+            invoiceAmount: 2000,
+            invoiceDate: today,
+            notes: 'Phase 8.4 AP invoice'
+        }, acctCookie);
+        assert.equal(invRes.status, 201);
+        createdSupplierInvoiceId = (await invRes.json()).id;
+
+        const supPayRes = await postJson(`/api/admin/supplier-invoices/${createdSupplierInvoiceId}/payments`, {
+            idempotencyKey: crypto.randomUUID(),
+            amount: 800,
+            paymentDate: today,
+            paymentMethod: 'Bank transfer',
+            referenceNumber: `SP84-${suffix}`,
+            notes: 'Partial settlement'
+        }, acctCookie);
+        assert.equal(supPayRes.status, 201);
+        createdSupplierPaymentId = (await supPayRes.json()).paymentId;
+
+        // 4. Verify live P&L deltas without supplier payment double-counting + low-stock integration
+        const afterSummary = await (await fetch(
+            `${baseUrl}/api/admin/finance/summary?from=${today}&to=${today}`,
+            { headers: { Cookie: acctCookie } }
+        )).json();
+
+        assert.equal(afterSummary.revenue.otherIncomeCollected, beforeSummary.revenue.otherIncomeCollected + 4500);
+        assert.equal(afterSummary.revenue.netCollectedRevenue, beforeSummary.revenue.netCollectedRevenue + 4500);
+        assert.equal(afterSummary.expenses.operatingExpensesTotal, beforeSummary.expenses.operatingExpensesTotal + 1200);
+        assert.equal(afterSummary.suppliers.paymentsInRange, beforeSummary.suppliers.paymentsInRange + 800);
+        assert.equal(afterSummary.suppliers.outstandingPayables, beforeSummary.suppliers.outstandingPayables + 1200);
+        assert.equal(afterSummary.profitAndLoss.netOperatingProfit, beforeSummary.profitAndLoss.netOperatingProfit + 3300);
+        assert.equal(afterSummary.profitAndLoss.netCashAfterSupplierPayments, beforeSummary.profitAndLoss.netCashAfterSupplierPayments + 2500);
+        assert.ok(afterSummary.inventory.activeAlerts.some(a => a.sku === `P84-SKU-${suffix}` && a.preferredSupplierName === `Phase84 Supplier ${suffix}`));
+
+        // 5. Verify Unified Ledger & Financial Audit Trail
+        const ledger = await (await fetch(
+            `${baseUrl}/api/admin/finance/ledger?from=${today}&to=${today}&search=${encodeURIComponent(suffix)}`,
+            { headers: { Cookie: acctCookie } }
+        )).json();
+        assert.ok(ledger.entries.some(e => e.entryType === 'other_income' && e.amount === 4500 && e.affectsOperatingPnl === true));
+        assert.ok(ledger.entries.some(e => e.entryType === 'expense' && e.amount === 1200 && e.affectsOperatingPnl === true));
+        assert.ok(ledger.entries.some(e => e.entryType === 'supplier_payment' && e.amount === 800 && e.affectsOperatingPnl === false));
+
+        const finAudit = await (await fetch(
+            `${baseUrl}/api/admin/finance/audit-logs`,
+            { headers: { Cookie: acctCookie } }
+        )).json();
+        assert.ok(finAudit.some(a => a.action === 'other_income_recorded' && a.targetId === otherJson.receiptNumber));
+    } finally {
+        if (createdSupplierPaymentId) await db.execute('DELETE FROM agh_supplier_payments WHERE id = ?', [createdSupplierPaymentId]);
+        if (createdSupplierInvoiceId) await db.execute('DELETE FROM agh_supplier_invoices WHERE id = ?', [createdSupplierInvoiceId]);
+        if (createdItemId) {
+            await db.execute('DELETE FROM agh_inventory_alerts WHERE item_id = ?', [createdItemId]);
+            await db.execute('DELETE FROM agh_inventory_transactions WHERE item_id = ?', [createdItemId]);
+            await db.execute('DELETE FROM agh_inventory_items WHERE id = ?', [createdItemId]);
+        }
+        if (createdCategoryId) await db.execute('DELETE FROM agh_inventory_categories WHERE id = ?', [createdCategoryId]);
+        if (createdSupplierId) await db.execute('DELETE FROM agh_suppliers WHERE id = ?', [createdSupplierId]);
+        if (createdExpenseId) await db.execute('DELETE FROM agh_expenses WHERE id = ?', [createdExpenseId]);
+        if (createdOtherPaymentId) await db.execute('DELETE FROM agh_payments WHERE id = ?', [createdOtherPaymentId]);
+        await db.execute('DELETE FROM agh_audit_logs WHERE actor_username IN (?, ?)', [acctUsername, process.env.ADMIN_USERNAME]);
+    }
+});
+
+test('Phase 8.5 notifications, deduplication, customer isolation, inventory alerts, and review moderation work end-to-end in MySQL', async () => {
+    const suffix = Date.now().toString(36).toUpperCase().slice(-6);
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Addis_Ababa' }).format(new Date());
+    const pastCheckIn = '2026-11-01';
+    const pastCheckOut = '2026-11-02';
+    const futureCheckIn = new Date(Date.now() + 20 * 86400000).toISOString().slice(0, 10);
+    const futureCheckOut = new Date(Date.now() + 22 * 86400000).toISOString().slice(0, 10);
+
+    let customerAId;
+    let customerBId;
+    let bookingRef;
+    let bookingId;
+    let pastBookingId;
+    let orderNumber;
+    let orderId;
+    let catId;
+    let invItemId;
+    let menuCatId;
+    let menuItemId;
+    let paymentId;
+    let reviewId;
+    const staffTokens = [];
+    const custTokens = [];
+
+    const kitUser = `kit85_${suffix}`;
+    const mgrUser = process.env.ADMIN_USERNAME;
+    await db.execute('DELETE FROM agh_notifications WHERE reference_id LIKE ?', [`%${suffix}%`]);
+
+    try {
+        // Verify Phase 8.5 schema columns & index in live hotel_reservation_dev
+        const [notifCols] = await db.execute(
+            `SELECT COLUMN_NAME AS col FROM information_schema.COLUMNS
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'agh_notifications' AND COLUMN_NAME = 'read_by'`
+        );
+        assert.equal(notifCols.length, 1);
+        const [reviewCols] = await db.execute(
+            `SELECT COLUMN_NAME AS col FROM information_schema.COLUMNS
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'agh_reviews' AND COLUMN_NAME IN ('moderated_by', 'moderated_at')`
+        );
+        assert.equal(reviewCols.length, 2);
+
+        // Register Customer A & Customer B
+        const regA = await fetch(`${baseUrl}/api/customer/register`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                fullName: `Phase85 GuestA ${suffix}`,
+                email: `p85a.${suffix}@example.com`,
+                phone: '0911850001',
+                password: 'phase85-password-a'
+            })
+        });
+        assert.equal(regA.status, 201);
+        customerAId = (await regA.json()).customer.id;
+        const custACookie = regA.headers.get('set-cookie').split(';')[0];
+        custTokens.push(custACookie);
+
+        const regB = await fetch(`${baseUrl}/api/customer/register`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                fullName: `Phase85 GuestB ${suffix}`,
+                email: `p85b.${suffix}@example.com`,
+                phone: '0911850002',
+                password: 'phase85-password-b'
+            })
+        });
+        assert.equal(regB.status, 201);
+        customerBId = (await regB.json()).customer.id;
+        const custBCookie = regB.headers.get('set-cookie').split(';')[0];
+        custTokens.push(custBCookie);
+
+        // Admin sign-in + kitchen account creation & login
+        const mgrLogin = await fetch(`${baseUrl}/api/admin/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username: mgrUser, password: process.env.ADMIN_PASSWORD })
+        });
+        assert.equal(mgrLogin.status, 200);
+        const mgrCookie = mgrLogin.headers.get('set-cookie').split(';')[0];
+
+        createdStaffUsernames.push(kitUser);
+        const createKit = await fetch(`${baseUrl}/api/admin/staff`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: mgrCookie },
+            body: JSON.stringify({
+                username: kitUser,
+                fullName: 'Phase 8.5 Kitchen',
+                role: 'kitchen',
+                password: 'p85-kitchen-pass-123'
+            })
+        });
+        assert.equal(createKit.status, 201);
+        const kitLogin = await fetch(`${baseUrl}/api/admin/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username: kitUser, password: 'p85-kitchen-pass-123' })
+        });
+        assert.equal(kitLogin.status, 200);
+        const kitCookie = kitLogin.headers.get('set-cookie').split(';')[0];
+
+        // 1. Booking event creates both admin + customer notifications
+        const bookRes = await fetch(`${baseUrl}/api/bookings`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: custACookie },
+            body: JSON.stringify({
+                customerName: `Phase85 GuestA ${suffix}`,
+                phone: '0911850001',
+                email: `p85a.${suffix}@example.com`,
+                roomType: 'Standard Room',
+                floor: '',
+                guests: 1,
+                roomCount: 1,
+                checkIn: futureCheckIn,
+                checkOut: futureCheckOut,
+                paymentMethod: 'Cash at hotel',
+                specialRequests: ''
+            })
+        });
+        assert.equal(bookRes.status, 201);
+        bookingRef = (await bookRes.json()).bookingReference;
+        const [[bRow]] = await db.execute('SELECT id FROM agh_bookings WHERE booking_reference = ?', [bookingRef]);
+        bookingId = Number(bRow.id);
+
+        // 2. Payment event creates admin + customer notifications
+        const payRes = await fetch(`${baseUrl}/api/admin/payments`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: mgrCookie },
+            body: JSON.stringify({
+                targetType: 'booking',
+                reference: bookingRef,
+                paymentType: 'payment',
+                method: 'Cash at hotel',
+                amount: 1000,
+                paidAt: today,
+                notes: `P85-${suffix}`
+            })
+        });
+        assert.equal(payRes.status, 201);
+        const payJson = await payRes.json();
+        paymentId = payJson.id;
+
+        // 3. Restaurant order event + kitchen status transition
+        const menuCatName = `P85Cat-${suffix}`;
+        const [mcIns] = await db.execute('INSERT INTO agh_menu_categories (name, is_active) VALUES (?, TRUE)', [menuCatName]);
+        menuCatId = Number(mcIns.insertId);
+        const [miIns] = await db.execute(
+            `INSERT INTO agh_menu_items (item_type, name, description, category, price, is_active, is_available, is_demo)
+             VALUES ('food', ?, 'P85 test dish', ?, 250.00, TRUE, TRUE, TRUE)`,
+            [`P85 Dish ${suffix}`, menuCatName]
+        );
+        menuItemId = Number(miIns.insertId);
+
+        const orderRes = await fetch(`${baseUrl}/api/orders`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: custACookie },
+            body: JSON.stringify({
+                customerName: `Phase85 GuestA ${suffix}`,
+                phone: '0911850001',
+                serviceType: 'takeaway',
+                items: [{ foodId: menuItemId, quantity: 1 }]
+            })
+        });
+        assert.equal(orderRes.status, 201);
+        orderNumber = (await orderRes.json()).orderNumber;
+        const [[oRow]] = await db.execute('SELECT id FROM agh_restaurant_orders WHERE order_number = ?', [orderNumber]);
+        orderId = Number(oRow.id);
+
+        assert.equal((await fetch(`${baseUrl}/api/admin/orders/${orderNumber}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json', Cookie: kitCookie },
+            body: JSON.stringify({ status: 'preparing' })
+        })).status, 200);
+
+        // 4. Low-stock inventory event triggers alert + single notification (no spam on 2nd stock-out while alert active)
+        const [icIns] = await db.execute(
+            'INSERT INTO agh_inventory_categories (name, description, is_active) VALUES (?, ?, TRUE)',
+            [`P85 InvCat ${suffix}`, 'Phase 8.5']
+        );
+        catId = Number(icIns.insertId);
+        const [itemIns] = await db.execute(
+            `INSERT INTO agh_inventory_items
+                (name, sku, category_id, unit_of_measure, quantity, minimum_stock, unit_cost, is_active, created_by)
+             VALUES (?, ?, ?, 'pcs', 5.000, 3.000, 100.00, TRUE, ?)`,
+            [`P85 Soap ${suffix}`, `P85-SKU-${suffix}`, catId, mgrUser]
+        );
+        invItemId = Number(itemIns.insertId);
+
+        assert.equal((await fetch(`${baseUrl}/api/admin/inventory/stock-out`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: mgrCookie },
+            body: JSON.stringify({
+                itemId: invItemId, quantity: 3, transactionType: 'issue',
+                department: 'Housekeeping', reason: 'Turnovers', idempotencyKey: crypto.randomUUID()
+            })
+        })).status, 201);
+        assert.equal((await fetch(`${baseUrl}/api/admin/inventory/stock-out`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: mgrCookie },
+            body: JSON.stringify({
+                itemId: invItemId, quantity: 1, transactionType: 'issue',
+                department: 'Housekeeping', reason: 'More turnovers', idempotencyKey: crypto.randomUUID()
+            })
+        })).status, 201);
+
+        const [invNotifRows] = await db.execute(
+            `SELECT id FROM agh_notifications
+             WHERE recipient_scope = 'admin' AND category = 'inventory' AND reference_id = ?`,
+            [String(invItemId)]
+        );
+        assert.equal(invNotifRows.length, 1);
+
+        // 5. Verified-stay review submission + moderation + customer notification deduplication
+        const [pbIns] = await db.execute(
+            `INSERT INTO agh_bookings
+                (booking_reference, customer_name, phone, email, room_type, assigned_floor,
+                 guests, room_count, check_in, check_out, nights, nightly_rate, total_price,
+                 payment_method, payment_status, status)
+             VALUES (?, ?, '0911850001', ?, 'Standard Room', 'First Floor', 1, 1, ?, ?, 1, 2000, 2000, 'Cash at hotel', 'paid', 'checked_out')`,
+            [`AGH-P85REV${suffix}`, `Phase85 GuestA ${suffix}`, `p85a.${suffix}@example.com`, pastCheckIn, pastCheckOut]
+        );
+        pastBookingId = Number(pbIns.insertId);
+        await db.execute('INSERT INTO agh_customer_bookings (customer_id, booking_id) VALUES (?, ?)', [customerAId, pastBookingId]);
+
+        const revRes = await fetch(`${baseUrl}/api/customer/reviews`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: custACookie },
+            body: JSON.stringify({
+                bookingId: pastBookingId,
+                rating: 4, cleanlinessRating: 5, serviceRating: 4, foodRating: 4,
+                reviewText: `Great stay P85 ${suffix} with clean linens.`
+            })
+        });
+        assert.equal(revRes.status, 201);
+        const filteredReviews = await (await fetch(
+            `${baseUrl}/api/admin/reviews?status=pending&search=${encodeURIComponent(suffix)}`,
+            { headers: { Cookie: mgrCookie } }
+        )).json();
+        assert.equal(filteredReviews.length, 1);
+        reviewId = filteredReviews[0].id;
+
+        // Moderate twice with identical reply -> single customer notification due to dedup_key
+        for (let i = 0; i < 2; i++) {
+            assert.equal((await fetch(`${baseUrl}/api/admin/reviews/${reviewId}`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json', Cookie: mgrCookie },
+                body: JSON.stringify({ status: 'published', adminResponse: 'Thank you for your verified stay review!' })
+            })).status, 200);
+        }
+        const [revNotifRows] = await db.execute(
+            `SELECT id FROM agh_notifications
+             WHERE recipient_scope = 'customer' AND customer_id = ? AND category = 'review' AND reference_id = ?`,
+            [customerAId, String(reviewId)]
+        );
+        assert.equal(revNotifRows.length, 1);
+
+        // 6. Verify strict privacy + RBAC + read-state persistence
+        const custANotifs = await (await fetch(`${baseUrl}/api/customer/notifications`, {
+            headers: { Cookie: custACookie }
+        })).json();
+        assert.ok(custANotifs.notifications.some(n => n.category === 'booking' && n.referenceId === bookingRef));
+        assert.ok(custANotifs.notifications.some(n => n.category === 'payment' && n.referenceId === bookingRef));
+        assert.ok(custANotifs.notifications.some(n => n.category === 'order' && n.referenceId === orderNumber));
+        assert.ok(custANotifs.notifications.some(n => n.category === 'review' && n.referenceId === String(reviewId)));
+
+        const custBNotifs = await (await fetch(`${baseUrl}/api/customer/notifications`, {
+            headers: { Cookie: custBCookie }
+        })).json();
+        assert.equal(custBNotifs.notifications.length, 0);
+
+        const targetNotifId = custANotifs.notifications[0].id;
+        assert.equal((await fetch(`${baseUrl}/api/customer/notifications/${targetNotifId}/read`, {
+            method: 'PATCH',
+            headers: { Cookie: custBCookie }
+        })).status, 403);
+
+        // Kitchen sees order notification, NOT booking notification
+        const kitNotifs = await (await fetch(`${baseUrl}/api/admin/notifications`, {
+            headers: { Cookie: kitCookie }
+        })).json();
+        assert.ok(kitNotifs.notifications.some(n => n.category === 'order' && n.referenceId === orderNumber));
+        assert.equal(kitNotifs.notifications.some(n => n.category === 'booking' && n.referenceId === bookingRef), false);
+
+        const mgrNotifs = await (await fetch(`${baseUrl}/api/admin/notifications?category=booking`, {
+            headers: { Cookie: mgrCookie }
+        })).json();
+        const bookingNotif = mgrNotifs.notifications.find(n => n.referenceId === bookingRef);
+        assert.ok(bookingNotif);
+        assert.equal((await fetch(`${baseUrl}/api/admin/notifications/${bookingNotif.id}/read`, {
+            method: 'PATCH',
+            headers: { Cookie: kitCookie }
+        })).status, 403);
+
+        assert.equal((await fetch(`${baseUrl}/api/customer/notifications/read-all`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: custACookie },
+            body: JSON.stringify({})
+        })).status, 200);
+        const custAAfter = await (await fetch(`${baseUrl}/api/customer/notifications`, {
+            headers: { Cookie: custACookie }
+        })).json();
+        assert.equal(custAAfter.unreadCount, 0);
+    } finally {
+        if (reviewId) await db.execute('DELETE FROM agh_reviews WHERE id = ?', [reviewId]);
+        if (paymentId) await db.execute('DELETE FROM agh_payments WHERE id = ?', [paymentId]);
+        if (orderId) {
+            await db.execute('DELETE FROM agh_customer_orders WHERE order_id = ?', [orderId]);
+            await db.execute('DELETE FROM agh_restaurant_order_items WHERE order_id = ?', [orderId]);
+            await db.execute('DELETE FROM agh_restaurant_orders WHERE id = ?', [orderId]);
+        }
+        if (menuItemId) await db.execute('DELETE FROM agh_menu_items WHERE id = ?', [menuItemId]);
+        if (menuCatId) await db.execute('DELETE FROM agh_menu_categories WHERE id = ?', [menuCatId]);
+        if (invItemId) {
+            await db.execute('DELETE FROM agh_notifications WHERE reference_type = ? AND reference_id = ?', ['inventory_item', String(invItemId)]);
+            await db.execute('DELETE FROM agh_inventory_alerts WHERE item_id = ?', [invItemId]);
+            await db.execute('DELETE FROM agh_inventory_transactions WHERE item_id = ?', [invItemId]);
+            await db.execute('DELETE FROM agh_inventory_items WHERE id = ?', [invItemId]);
+        }
+        if (catId) await db.execute('DELETE FROM agh_inventory_categories WHERE id = ?', [catId]);
+        if (bookingId) {
+            await db.execute('DELETE FROM agh_customer_bookings WHERE booking_id = ?', [bookingId]);
+            await db.execute('DELETE FROM agh_bookings WHERE id = ?', [bookingId]);
+        }
+        if (pastBookingId) {
+            await db.execute('DELETE FROM agh_customer_bookings WHERE booking_id = ?', [pastBookingId]);
+            await db.execute('DELETE FROM agh_bookings WHERE id = ?', [pastBookingId]);
+        }
+        if (bookingRef) await db.execute('DELETE FROM agh_notifications WHERE reference_id = ?', [bookingRef]);
+        if (orderNumber) await db.execute('DELETE FROM agh_notifications WHERE reference_id = ?', [orderNumber]);
+        if (reviewId) await db.execute('DELETE FROM agh_notifications WHERE reference_type = ? AND reference_id = ?', ['review', String(reviewId)]);
+        if (customerAId) {
+            await db.execute('DELETE FROM agh_notifications WHERE customer_id = ?', [customerAId]);
+            await db.execute('DELETE FROM agh_customers WHERE id = ?', [customerAId]);
+        }
+        if (customerBId) await db.execute('DELETE FROM agh_customers WHERE id = ?', [customerBId]);
+        await db.execute('DELETE FROM agh_audit_logs WHERE actor_username IN (?, ?)', [mgrUser, kitUser]);
+    }
 });

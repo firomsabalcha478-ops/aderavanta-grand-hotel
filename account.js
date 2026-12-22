@@ -36,12 +36,27 @@ const oromoLabels = {
     sumActiveLabel: 'Kan hojii irra jiran / dhufan',
     sumHistoryLabel: 'Seenaa kireeffannaa',
     sumOrdersLabel: 'Ajaja nyaataa',
+    sumNotifLabel: 'Beeksisa hin dubbifamne',
     tabBookingsBtn: 'Kireeffannaa fi seenaa koo',
     tabOrdersBtn: 'Ajaja nyaataa koo',
+    tabNotificationsLabel: 'Beeksisa',
+    tabReviewsBtn: 'Yaada fi madaallii',
     tabProfileBtn: 'Eenyummaa fi jecha iccitii',
     activeBookingsHeading: 'Kireeffannaa ammaa fi dhufan',
     pastBookingsHeading: 'Seenaa kireeffannaa',
     ordersHeading: 'Ajaja nyaataa koo',
+    notificationsHeading: 'Beeksisa koo',
+    optNotifAll: 'Hunda',
+    optNotifUnread: 'Kan hin dubbifamne',
+    optNotifRead: 'Kan dubbifame',
+    optNotifCatAll: 'Gosoota hunda',
+    optNotifCatBooking: 'Kireeffannaa',
+    optNotifCatPayment: 'Kaffaltii',
+    optNotifCatOrder: 'Ajaja nyaataa',
+    optNotifCatReview: 'Madaalliiwwan',
+    customerNotifMarkAll: 'Hunda dubbifameera jedhaa',
+    customerFeedbackHeading: 'Yaada koo fi deebii hoteelaa',
+    customerSubmitReviewLink: 'Yaada barreessaa ykn ilaalaa',
     profileHeading: 'Odeeffannoo dhuunfaa',
     profileNameLabel: 'Maqaa guutuu',
     profilePhoneLabel: 'Lakkoofsa bilbilaa',
@@ -67,6 +82,7 @@ function setPortalLanguage(lang) {
     });
     document.documentElement.lang = siteLanguage;
     accountLanguageToggle.textContent = useOromo ? 'English' : 'Afaan Oromo';
+    accountLanguageToggle.setAttribute('aria-label', useOromo ? 'Switch language to English' : 'Switch language to Afaan Oromo');
     if (currentCustomer) {
         customerSessionInfo.textContent = useOromo
             ? `Maqaa ${currentCustomer.fullName} (${currentCustomer.email}) tiin seentaniittu.`
@@ -76,6 +92,9 @@ function setPortalLanguage(lang) {
 
 accountLanguageToggle.addEventListener('click', () => {
     setPortalLanguage(siteLanguage === 'om' ? 'en' : 'om');
+    if (currentCustomer) {
+        loadCustomerPortal();
+    }
 });
 
 async function request(url, options) {
@@ -97,11 +116,50 @@ async function request(url, options) {
     return result;
 }
 
+function showCustomerToast(message, isError) {
+    const stack = document.getElementById('customerToastStack');
+    if (!stack || !message) return;
+    const toast = document.createElement('div');
+    toast.className = `agh-toast ${isError ? 'is-error' : 'is-success'}`;
+    const span = document.createElement('span');
+    span.textContent = message;
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'agh-toast-close';
+    closeBtn.setAttribute('aria-label', 'Dismiss notification');
+    closeBtn.textContent = '×';
+    closeBtn.addEventListener('click', () => toast.remove());
+    toast.append(span, closeBtn);
+    stack.appendChild(toast);
+    while (stack.children.length > 4) {
+        stack.firstElementChild.remove();
+    }
+    window.setTimeout(() => {
+        if (toast.isConnected) toast.remove();
+    }, 4200);
+}
+
 function showMessage(target, message, isError) {
     target.textContent = message;
     target.classList.toggle('is-error', Boolean(isError));
     target.classList.toggle('is-success', Boolean(message) && !isError);
+    if (message && target.id && (isError || target.id === 'customerDashboardMessage')) {
+        showCustomerToast(message, isError);
+    }
 }
+
+[['toggleLoginPassword', 'loginPassword'], ['toggleRegisterPassword', 'registerPassword']].forEach(([btnId, inputId]) => {
+    const btn = document.getElementById(btnId);
+    const input = document.getElementById(inputId);
+    if (!btn || !input) return;
+    btn.addEventListener('click', () => {
+        const nextVisible = input.type === 'password';
+        input.type = nextVisible ? 'text' : 'password';
+        btn.textContent = nextVisible ? 'Hide' : 'Show';
+        btn.setAttribute('aria-pressed', String(nextVisible));
+        btn.setAttribute('aria-label', nextVisible ? 'Hide password' : 'Show password');
+    });
+});
 
 function makeElement(tag, className, value) {
     const node = document.createElement(tag);
@@ -112,6 +170,13 @@ function makeElement(tag, className, value) {
 
 function formatEtb(value) {
     return `${new Intl.NumberFormat('en').format(value)} ETB`;
+}
+
+function formatRestaurantEtb(value) {
+    return `${new Intl.NumberFormat('en', {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2
+    }).format(Number(value))} ETB`;
 }
 
 function hotelToday() {
@@ -307,15 +372,22 @@ async function loadCustomerOrders() {
     list.replaceChildren();
     orders.forEach(order => {
         const card = makeElement('article', 'admin-card');
-        card.appendChild(makeElement('h3', '', `${order.orderNumber} · ${formatEtb(order.totalPrice)}`));
+        card.appendChild(makeElement('h3', '', `${order.orderNumber} · ${formatRestaurantEtb(order.totalPrice)}`));
         const locationDetail = order.roomNumber
             ? `Room ${order.roomNumber}`
             : order.tableNumber
                 ? `Table ${order.tableNumber}`
                 : 'Takeaway';
         card.appendChild(makeElement('p', '', `${order.serviceType} · ${locationDetail} · ${order.createdAt}`));
-        const itemsText = order.items.map(item => `${item.quantity} × ${item.name} (${formatEtb(item.unitPrice)})`).join(' · ');
+        const itemsText = order.items.map(item => `${item.quantity} × ${item.name} (${formatRestaurantEtb(item.unitPrice)})`).join(' · ');
         card.appendChild(makeElement('p', '', itemsText));
+        if (typeof order.specialInstructions === 'string' && order.specialInstructions.trim()) {
+            card.appendChild(makeElement(
+                'p',
+                'restaurant-order-instructions',
+                `Special instructions: ${order.specialInstructions}`
+            ));
+        }
         const statusLine = makeElement('p', '');
         const badge = makeElement('span', `admin-status-badge is-${['ready', 'served', 'completed'].includes(order.status) ? 'clean' : order.status === 'cancelled' ? 'dirty' : 'inspecting'}`, order.status.toUpperCase());
         statusLine.append('Kitchen status: ', badge);
@@ -357,12 +429,114 @@ async function verifyReturnedChapaPayment() {
     }
 }
 
+function updateCustomerNotificationBadge(unreadCount) {
+    const count = Number(unreadCount || 0);
+    const sumEl = document.getElementById('summaryCustomerNotifications');
+    if (sumEl) sumEl.textContent = String(count);
+    const tabBadge = document.getElementById('customerNotifTabBadge');
+    if (tabBadge) {
+        tabBadge.textContent = String(count);
+        tabBadge.hidden = count <= 0;
+    }
+}
+
+async function loadCustomerNotifications() {
+    const status = document.getElementById('customerNotifStatus')?.value || '';
+    const category = document.getElementById('customerNotifCategory')?.value || '';
+    const qs = new URLSearchParams();
+    if (status) qs.set('status', status);
+    if (category) qs.set('category', category);
+    const result = await request(`/api/customer/notifications${qs.toString() ? `?${qs.toString()}` : ''}`);
+    updateCustomerNotificationBadge(result.unreadCount);
+    const list = document.getElementById('customerNotificationList');
+    if (!list) return;
+    if (!Array.isArray(result.notifications) || !result.notifications.length) {
+        showEmpty(list, siteLanguage === 'om' ? 'Beeksisni hin jiru.' : 'No notifications match your selection.');
+        return;
+    }
+    list.replaceChildren();
+    result.notifications.forEach(notif => {
+        const card = makeElement('article', `admin-card${notif.isRead ? '' : ' is-unread'}`);
+        card.appendChild(makeElement('h3', '', `${notif.title} · ${notif.category.toUpperCase()}`));
+        card.appendChild(makeElement('p', '', notif.message));
+        const meta = `${notif.createdAt}${notif.referenceId ? ` · Ref: ${notif.referenceId}` : ''}${notif.isRead ? ` · Read${notif.readAt ? ` (${notif.readAt})` : ''}` : ' · Unread'}`;
+        card.appendChild(makeElement('p', '', meta));
+        if (!notif.isRead) {
+            const btn = makeElement('button', 'btn btn-outline', siteLanguage === 'om' ? 'Dubbifameera jedhaa' : 'Mark as read');
+            btn.type = 'button';
+            btn.addEventListener('click', async () => {
+                btn.disabled = true;
+                try {
+                    const updated = await request(`/api/customer/notifications/${notif.id}/read`, {
+                        method: 'PATCH',
+                        body: '{}'
+                    });
+                    updateCustomerNotificationBadge(updated.unreadCount);
+                    await loadCustomerNotifications();
+                } catch (error) {
+                    showMessage(customerDashboardMessage, error.message, true);
+                    btn.disabled = false;
+                }
+            });
+            card.appendChild(makeElement('div', 'admin-card-actions')).appendChild(btn);
+        }
+        list.appendChild(card);
+    });
+}
+
+async function loadCustomerFeedback() {
+    const [reviews, eligible] = await Promise.all([
+        request('/api/customer/reviews'),
+        request('/api/customer/reviews/eligible-bookings')
+    ]);
+    const noteEl = document.getElementById('customerReviewEligibleNote');
+    if (noteEl) {
+        if (siteLanguage === 'om') {
+            noteEl.textContent = eligible.length
+                ? `Turtiiwwan xumuraman ${eligible.length} yaada barreessuuf qophaa'an qabdu.`
+                : 'Turtiiwwan xumuraman hundi madaalamaniiru ykn ba\'umsa eegaa jiru.';
+        } else {
+            noteEl.textContent = eligible.length
+                ? `You have ${eligible.length} completed stay(s) ready to review on the Reviews page.`
+                : 'All completed stays linked to your account have been reviewed, or await checkout.';
+        }
+    }
+    const list = document.getElementById('customerFeedbackList');
+    if (!list) return;
+    if (!reviews.length) {
+        showEmpty(list, siteLanguage === 'om' ? 'Hanga ammaatti yaada hin galchine.' : 'You have not submitted any stay reviews yet.');
+        return;
+    }
+    list.replaceChildren();
+    reviews.forEach(review => {
+        const card = makeElement('article', 'admin-card');
+        card.appendChild(makeElement('h3', '', `${review.rating}/5 · ${siteLanguage === 'om' ? 'Haala' : 'Status'}: ${review.status.toUpperCase()}`));
+        card.appendChild(makeElement('p', '', review.reviewText));
+        const breakdown = [
+            [siteLanguage === 'om' ? 'Qulqullina' : 'Cleanliness', review.cleanlinessRating],
+            [siteLanguage === 'om' ? 'Tajaajila' : 'Service', review.serviceRating],
+            [siteLanguage === 'om' ? 'Nyaata' : 'Food', review.foodRating]
+        ].filter(([, val]) => Number.isInteger(val)).map(([k, v]) => `${k}: ${v}/5`).join(' · ');
+        if (breakdown) card.appendChild(makeElement('p', '', breakdown));
+        card.appendChild(makeElement('p', '', `${siteLanguage === 'om' ? 'Galmaa\'e' : 'Submitted'}: ${review.createdAt}`));
+        if (review.adminResponse) {
+            card.appendChild(makeElement('p', 'review-response', `${siteLanguage === 'om' ? 'Deebii hoteelaa' : 'Hotel response'}: ${review.adminResponse}${review.respondedAt ? ` (${review.respondedAt})` : ''}`));
+        }
+        list.appendChild(card);
+    });
+}
+
 async function loadCustomerPortal() {
     showMessage(customerDashboardMessage, 'Loading your dashboard…', false);
     try {
         populateProfileForm();
         const verificationFeedback = await verifyReturnedChapaPayment();
-        await Promise.all([loadCustomerBookings(), loadCustomerOrders()]);
+        await Promise.all([
+            loadCustomerBookings(),
+            loadCustomerOrders(),
+            loadCustomerNotifications(),
+            loadCustomerFeedback()
+        ]);
         if (verificationFeedback) {
             showMessage(customerDashboardMessage, verificationFeedback.text, verificationFeedback.isError);
         } else {
@@ -475,6 +649,26 @@ document.getElementById('customerLogout').addEventListener('click', async () => 
 });
 
 document.getElementById('refreshCustomerPortal').addEventListener('click', loadCustomerPortal);
+document.getElementById('customerNotifStatus')?.addEventListener('change', () => {
+    loadCustomerNotifications().catch(error => showMessage(customerDashboardMessage, error.message, true));
+});
+document.getElementById('customerNotifCategory')?.addEventListener('change', () => {
+    loadCustomerNotifications().catch(error => showMessage(customerDashboardMessage, error.message, true));
+});
+document.getElementById('customerNotifMarkAll')?.addEventListener('click', async () => {
+    const category = document.getElementById('customerNotifCategory')?.value || '';
+    try {
+        const result = await request('/api/customer/notifications/read-all', {
+            method: 'POST',
+            body: JSON.stringify({ category })
+        });
+        updateCustomerNotificationBadge(result.unreadCount);
+        await loadCustomerNotifications();
+        showMessage(customerDashboardMessage, `${result.updatedCount || 0} notification(s) marked read.`, false);
+    } catch (error) {
+        showMessage(customerDashboardMessage, error.message, true);
+    }
+});
 
 document.querySelectorAll('[data-customer-tab]').forEach(button => {
     button.addEventListener('click', () => {

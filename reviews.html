@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="Read verified guest reviews and share feedback about your stay at Aderavanta Grand Hotel.">
+    <title>Reviews &amp; Feedback | Aderavanta Grand Hotel</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Playfair+Display:wght@500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/style.css">
+    <script src="/reviews.js" defer></script>
+</head>
+<body>
+    <header class="reviews-page-header">
+        <div class="container reviews-page-navbar">
+            <a href="/" class="logo">
+                <span>ADERAVANTA</span>
+                <small>GRAND HOTEL</small>
+            </a>
+            <nav aria-label="Main navigation">
+                <a href="/">Home</a>
+                <a href="#guest-reviews">Guest reviews</a>
+                <a href="#submit-review">Share feedback</a>
+                <a href="/account">My Account</a>
+                <a href="/#booking" class="nav-book">Reserve a Stay</a>
+            </nav>
+        </div>
+    </header>
+    <main>
+        <section class="section reviews" id="guest-reviews">
+            <div class="container">
+                <div class="section-heading">
+                    <p class="section-label">GUEST EXPERIENCES</p>
+                    <h1>Reviews &amp; Feedback</h1>
+                    <p>Every published review is checked by our team. Guest identities are not shown publicly.</p>
+                </div>
+                <div class="reviews-summary" id="reviewsSummary" role="status" aria-live="polite">
+                    Loading guest reviews…
+                </div>
+                <div class="review-list" id="reviewList" aria-live="polite"></div>
+            </div>
+        </section>
+        <section class="section review-submit-section" id="submit-review">
+            <div class="container">
+                <div class="section-heading">
+                    <p class="section-label">YOUR EXPERIENCE MATTERS</p>
+                    <h2>Share your stay feedback</h2>
+                    <p>Reviews are available to signed-in customers after a completed stay. Each stay can be reviewed once.</p>
+                </div>
+                <p class="review-access-notice" id="reviewAccessNotice" role="status" aria-live="polite">
+                    Checking your review access…
+                </p>
+                <p class="review-login-prompt" id="reviewLoginPrompt" hidden>
+                    <a class="btn btn-primary" href="/account">Sign in to your account</a>
+                    Then return here to review an eligible completed stay.
+                </p>
+                <form class="review-form" id="reviewForm" hidden>
+                    <div class="form-group">
+                        <label for="reviewBooking">Completed stay</label>
+                        <select id="reviewBooking" name="bookingId" required>
+                            <option value="">Choose a stay</option>
+                        </select>
+                    </div>
+                    <div class="form-row review-rating-grid">
+                        <div class="form-group">
+                            <label for="reviewRating">Overall experience</label>
+                            <select id="reviewRating" name="rating" required>
+                                <option value="">Choose a rating</option>
+                                <option value="5">5 — Excellent</option>
+                                <option value="4">4 — Very good</option>
+                                <option value="3">3 — Good</option>
+                                <option value="2">2 — Fair</option>
+                                <option value="1">1 — Poor</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label for="reviewCleanliness">Room cleanliness</label>
+                            <select id="reviewCleanliness" name="cleanlinessRating" required>
+                                <option value="">Choose a rating</option>
+                                <option value="5">5 — Excellent</option>
+                                <option value="4">4 — Very good</option>
+                                <option value="3">3 — Good</option>
+                                <option value="2">2 — Fair</option>
+                                <option value="1">1 — Poor</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label for="reviewService">Staff service</label>
+                            <select id="reviewService" name="serviceRating" required>
+                                <option value="">Choose a rating</option>
+                                <option value="5">5 — Excellent</option>
+                                <option value="4">4 — Very good</option>
+                                <option value="3">3 — Good</option>
+                                <option value="2">2 — Fair</option>
+                                <option value="1">1 — Poor</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label for="reviewFood">Food quality</label>
+                            <select id="reviewFood" name="foodRating" required>
+                                <option value="">Choose a rating</option>
+                                <option value="5">5 — Excellent</option>
+                                <option value="4">4 — Very good</option>
+                                <option value="3">3 — Good</option>
+                                <option value="2">2 — Fair</option>
+                                <option value="1">1 — Poor</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label for="reviewText">Feedback and suggestions</label>
+                        <textarea id="reviewText" name="reviewText" rows="5" minlength="10" maxlength="1000" required></textarea>
+                    </div>
+                    <button class="btn btn-primary" id="reviewSubmitButton" type="submit">Submit review</button>
+                    <p class="review-notice" id="reviewNotice" role="status" aria-live="polite"></p>
+                    <small class="form-note">Your name is used for staff follow-up and is never displayed on public reviews.</small>
+                </form>
+            </div>
+        </section>
+        <section class="section reviews-customer-history">
+            <div class="container">
+                <div class="section-heading">
+                    <p class="section-label">YOUR SUBMISSIONS</p>
+                    <h2>My submitted reviews</h2>
+                </div>
+                <div class="review-list" id="customerReviewList" aria-live="polite"></div>
+            </div>
+        </section>
+    </main>
+    <footer class="reviews-page-footer">
+        <div class="container">
+            <a href="/">Aderavanta Grand Hotel</a>
+            <span> · </span>
+            <a href="/account">My Account</a>
+        </div>
+    </footer>
+</body>
+</html>

@@ -46,17 +46,18 @@
             <nav class="navlinks" id="navlinks">
                 <a href="#home">Home</a>
                 <a href="#about">About</a>
-                <a href="#floors">Hotel Floors</a>
+                <a href="#floors" class="nav-secondary">Hotel Floors</a>
                 <a href="#rooms">Accommodation &amp; Rooms</a>
-                <a href="#booking">Room Booking</a>
-                <a href="#pool">Swimming Pool</a>
+                <a href="#pool" class="nav-secondary">Swimming Pool</a>
                 <a href="#dining">Dining &amp; Refreshments</a>
-                <a href="#restaurant-order">Your Restaurant Order</a>
-                <a href="#services">Services</a>
+                <a href="#restaurant-order" class="nav-secondary">Your Restaurant Order</a>
+                <a href="#services" class="nav-secondary">Services</a>
                 <a href="#gallery">Gallery</a>
+                <a href="/reviews">Reviews &amp; Feedback</a>
                 <a href="#contact">Contact Us</a>
-                <a href="#location">Our Location</a>
+                <a href="#location" class="nav-secondary">Our Location</a>
                 <a href="/account" id="customerNavLink">My Account</a>
+                <a href="#booking" class="nav-book">Room Booking</a>
                 <button class="language-toggle" id="languageToggle" type="button" aria-label="Switch language to Afaan Oromo">
                     Afaan Oromo
                 </button>
@@ -192,9 +193,10 @@
                     <div class="floor-card-media">
                         <img
                             class="floor-card-image"
-                            src="https://images.unsplash.com/photo-1611892440504-42a792e24d32?auto=format&amp;fit=crop&amp;w=1200&amp;q=85"
+                            src="https://images.unsplash.com/photo-1631049307264-da0ec9d70304?auto=format&amp;fit=crop&amp;w=1200&amp;q=85"
                             alt="Bright, comfortable hotel accommodation with a neatly made bed"
                             loading="lazy"
+                            decoding="async"
                         >
                     </div>
                     <div class="floor-card-content">
@@ -217,9 +219,10 @@
                     <div class="floor-card-media">
                         <img
                             class="floor-card-image"
-                            src="https://images.unsplash.com/photo-1590490360182-c33d57733427?auto=format&amp;fit=crop&amp;w=1200&amp;q=85"
+                            src="https://images.unsplash.com/photo-1582719478250-c89cae4dc85b?auto=format&amp;fit=crop&amp;w=1200&amp;q=85"
                             alt="Modern private hotel room with a comfortable bed"
                             loading="lazy"
+                            decoding="async"
                         >
                     </div>
                     <div class="floor-card-content">
@@ -244,6 +247,7 @@
                             src="https://images.unsplash.com/photo-1578683010236-d716f9a3f461?auto=format&amp;fit=crop&amp;w=1200&amp;q=85"
                             alt="Comfortable hotel bedroom with multiple sleeping spaces"
                             loading="lazy"
+                            decoding="async"
                         >
                     </div>
                     <div class="floor-card-content">
@@ -265,9 +269,10 @@
                     <div class="floor-card-media">
                         <img
                             class="floor-card-image"
-                            src="https://images.unsplash.com/photo-1555854877-bab0e564b8d5?auto=format&amp;fit=crop&amp;w=1200&amp;q=85"
+                            src="https://images.unsplash.com/photo-1522771739844-6a9f6d5f14af?auto=format&amp;fit=crop&amp;w=1200&amp;q=85"
                             alt="Shared hostel-style bedroom with multiple beds"
                             loading="lazy"
+                            decoding="async"
                         >
                     </div>
                     <div class="floor-card-content">
@@ -327,18 +332,24 @@
                 <p class="room-results" id="roomResults" aria-live="polite"></p>
             </div>
 
+            <p class="demo-data-notice" id="demoDataNotice" role="note" hidden>
+                DEMO DATA ONLY - These room rates and records are for development and testing, not actual hotel pricing or availability.
+            </p>
+
             <div class="room-grid">
 
                 <!-- STANDARD ROOM -->
 
                 <div class="room-card" data-room-category="comfort">
 
-                    <img
-                        src="https://images.unsplash.com/photo-1611892440504-42a792e24d32?auto=format&fit=crop&w=900&q=85"
-                        alt="Standard hotel room"
-                        loading="lazy"
-                        decoding="async"
-                    >
+                    <div class="room-card-img-wrap">
+                        <img
+                            src="https://images.unsplash.com/photo-1611892440504-42a792e24d32?auto=format&fit=crop&w=900&q=85"
+                            alt="Standard hotel room"
+                            loading="lazy"
+                            decoding="async"
+                        >
+                    </div>
 
                     <div class="room-info">
                         <span class="room-tag">COMFORT</span>
@@ -349,7 +360,10 @@
                         </p>
                         <p class="room-rate" data-room-rate="Standard Room">Loading rate…</p>
                         <p class="room-availability" data-room-availability="Standard Room" aria-live="polite">Choose dates in the booking form to check availability.</p>
-                        <a href="#booking" class="room-link" data-room="Standard Room">Book Your Room</a>
+                        <div class="room-card-actions">
+                            <a href="#booking" class="room-link" data-room="Standard Room">Book Your Room</a>
+                            <button type="button" class="btn btn-outline room-quick-view" data-room-quick-view="Standard Room">Quick View</button>
+                        </div>
                     </div>
 
                 </div>
@@ -359,12 +373,14 @@
 
                 <div class="room-card" data-room-category="comfort">
 
-                    <img
-                        src="https://images.unsplash.com/photo-1590490360182-c33d57733427?auto=format&fit=crop&w=900&q=85"
-                        alt="Deluxe hotel room"
-                        loading="lazy"
-                        decoding="async"
-                    >
+                    <div class="room-card-img-wrap">
+                        <img
+                            src="https://images.unsplash.com/photo-1590490360182-c33d57733427?auto=format&fit=crop&w=900&q=85"
+                            alt="Deluxe hotel room"
+                            loading="lazy"
+                            decoding="async"
+                        >
+                    </div>
 
                     <div class="room-info">
                         <span class="room-tag">POPULAR</span>
@@ -375,7 +391,10 @@
                         </p>
                         <p class="room-rate" data-room-rate="Deluxe Room">Loading rate…</p>
                         <p class="room-availability" data-room-availability="Deluxe Room" aria-live="polite">Choose dates in the booking form to check availability.</p>
-                        <a href="#booking" class="room-link" data-room="Deluxe Room">Book Your Room</a>
+                        <div class="room-card-actions">
+                            <a href="#booking" class="room-link" data-room="Deluxe Room">Book Your Room</a>
+                            <button type="button" class="btn btn-outline room-quick-view" data-room-quick-view="Deluxe Room">Quick View</button>
+                        </div>
                     </div>
 
                 </div>
@@ -385,12 +404,14 @@
 
                 <div class="room-card" data-room-category="premium">
 
-                    <img
-                        src="https://images.unsplash.com/photo-1616486338812-3dadae4b4ace?auto=format&fit=crop&w=900&q=85"
-                        alt="VIP luxury suite"
-                        loading="lazy"
-                        decoding="async"
-                    >
+                    <div class="room-card-img-wrap">
+                        <img
+                            src="https://images.unsplash.com/photo-1616486338812-3dadae4b4ace?auto=format&fit=crop&w=900&q=85"
+                            alt="VIP luxury suite"
+                            loading="lazy"
+                            decoding="async"
+                        >
+                    </div>
 
                     <div class="room-info">
                         <span class="room-tag">PREMIUM</span>
@@ -401,7 +422,10 @@
                         </p>
                         <p class="room-rate" data-room-rate="VIP Suite">Loading rate…</p>
                         <p class="room-availability" data-room-availability="VIP Suite" aria-live="polite">Choose dates in the booking form to check availability.</p>
-                        <a href="#booking" class="room-link" data-room="VIP Suite">Book Your Room</a>
+                        <div class="room-card-actions">
+                            <a href="#booking" class="room-link" data-room="VIP Suite">Book Your Room</a>
+                            <button type="button" class="btn btn-outline room-quick-view" data-room-quick-view="VIP Suite">Quick View</button>
+                        </div>
 
                     </div>
 
@@ -409,12 +433,14 @@
 
                 <div class="room-card" data-room-category="premium">
 
-                    <img
-                        src="https://images.unsplash.com/photo-1611892440504-42a792e24d32?auto=format&fit=crop&w=900&q=85"
-                        alt="Elegant hotel suite"
-                        loading="lazy"
-                        decoding="async"
-                    >
+                    <div class="room-card-img-wrap">
+                        <img
+                            src="https://images.unsplash.com/photo-1591088398332-8a7791972843?auto=format&fit=crop&w=900&q=85"
+                            alt="Elegant hotel suite"
+                            loading="lazy"
+                            decoding="async"
+                        >
+                    </div>
 
                     <div class="room-info">
                         <span class="room-tag">SPACIOUS</span>
@@ -425,7 +451,10 @@
                         </p>
                         <p class="room-rate" data-room-rate="Suite">Loading rate…</p>
                         <p class="room-availability" data-room-availability="Suite" aria-live="polite">Choose dates in the booking form to check availability.</p>
-                        <a href="#booking" class="room-link" data-room="Suite">Book Your Room</a>
+                        <div class="room-card-actions">
+                            <a href="#booking" class="room-link" data-room="Suite">Book Your Room</a>
+                            <button type="button" class="btn btn-outline room-quick-view" data-room-quick-view="Suite">Quick View</button>
+                        </div>
                     </div>
 
                 </div>
@@ -435,12 +464,14 @@
 
                 <div class="room-card" data-room-category="groups">
 
-                    <img
-                        src="https://images.unsplash.com/photo-1595576508898-0ad5c879a061?auto=format&fit=crop&w=900&q=85"
-                        alt="Twin hotel room"
-                        loading="lazy"
-                        decoding="async"
-                    >
+                    <div class="room-card-img-wrap">
+                        <img
+                            src="https://images.unsplash.com/photo-1595576508898-0ad5c879a061?auto=format&fit=crop&w=900&q=85"
+                            alt="Twin hotel room"
+                            loading="lazy"
+                            decoding="async"
+                        >
+                    </div>
 
                     <div class="room-info">
                         <span class="room-tag">TWO GUESTS</span>
@@ -451,7 +482,10 @@
                         </p>
                         <p class="room-rate" data-room-rate="Twin Room">Loading rate…</p>
                         <p class="room-availability" data-room-availability="Twin Room" aria-live="polite">Choose dates in the booking form to check availability.</p>
-                        <a href="#booking" class="room-link" data-room="Twin Room">Book Your Room</a>
+                        <div class="room-card-actions">
+                            <a href="#booking" class="room-link" data-room="Twin Room">Book Your Room</a>
+                            <button type="button" class="btn btn-outline room-quick-view" data-room-quick-view="Twin Room">Quick View</button>
+                        </div>
                     </div>
 
                 </div>
@@ -461,12 +495,14 @@
 
                 <div class="room-card" data-room-category="groups">
 
-                    <img
-                        src="https://images.unsplash.com/photo-1566665797739-1674de7a421a?auto=format&fit=crop&w=900&q=85"
-                        alt="Family hotel room"
-                        loading="lazy"
-                        decoding="async"
-                    >
+                    <div class="room-card-img-wrap">
+                        <img
+                            src="https://images.unsplash.com/photo-1566665797739-1674de7a421a?auto=format&fit=crop&w=900&q=85"
+                            alt="Family hotel room"
+                            loading="lazy"
+                            decoding="async"
+                        >
+                    </div>
 
                     <div class="room-info">
                         <span class="room-tag">FAMILY</span>
@@ -477,7 +513,10 @@
                         </p>
                         <p class="room-rate" data-room-rate="Family Room">Loading rate…</p>
                         <p class="room-availability" data-room-availability="Family Room" aria-live="polite">Choose dates in the booking form to check availability.</p>
-                        <a href="#booking" class="room-link" data-room="Family Room">Book Your Room</a>
+                        <div class="room-card-actions">
+                            <a href="#booking" class="room-link" data-room="Family Room">Book Your Room</a>
+                            <button type="button" class="btn btn-outline room-quick-view" data-room-quick-view="Family Room">Quick View</button>
+                        </div>
                     </div>
 
                 </div>
@@ -487,12 +526,14 @@
 
                 <div class="room-card" data-room-category="budget">
 
-                    <img
-                        src="https://images.unsplash.com/photo-1555854877-bab0e564b8d5?auto=format&fit=crop&w=900&q=85"
-                        alt="Shared accommodation"
-                        loading="lazy"
-                        decoding="async"
-                    >
+                    <div class="room-card-img-wrap">
+                        <img
+                            src="https://images.unsplash.com/photo-1555854877-bab0e564b8d5?auto=format&fit=crop&w=900&q=85"
+                            alt="Shared accommodation"
+                            loading="lazy"
+                            decoding="async"
+                        >
+                    </div>
 
                     <div class="room-info">
                         <span class="room-tag">BUDGET FRIENDLY</span>
@@ -503,7 +544,10 @@
                         </p>
                         <p class="room-rate" data-room-rate="Shared Bed Space">Loading rate…</p>
                         <p class="room-availability" data-room-availability="Shared Bed Space" aria-live="polite">Choose dates in the booking form to check availability.</p>
-                        <a href="#booking" class="room-link" data-room="Shared Bed Space">Book Your Room</a>
+                        <div class="room-card-actions">
+                            <a href="#booking" class="room-link" data-room="Shared Bed Space">Book Your Room</a>
+                            <button type="button" class="btn btn-outline room-quick-view" data-room-quick-view="Shared Bed Space">Quick View</button>
+                        </div>
                     </div>
 
                 </div>
@@ -665,6 +709,7 @@
                         <select id="payment" name="payment" required>
                             <option value="">Select payment method</option>
                             <option value="Cash at hotel">Cash at Hotel</option>
+                            <option value="Chapa">Chapa (Online Checkout)</option>
                             <option value="Telebirr">Telebirr</option>
                             <option value="CBE Birr">CBE Birr</option>
                             <option value="Bank transfer">Bank transfer</option>
@@ -753,7 +798,7 @@
 
                 <small class="form-note">
                     Your booking request is checked against live room inventory and saved securely.
-                    Payment is not processed online; the hotel verifies payments manually.
+                    Submitting this form creates a pending reservation without charging immediately; you can pay online with Chapa or view receipts in your <a href="/account">Customer Account</a>.
                 </small>
 
             </form>
@@ -846,16 +891,17 @@
             </div>
 
             <div class="menu-area">
+                <p class="menu-demo-notice" id="menuDemoPricingNotice" role="note" hidden>
+                    Development demonstration pricing: all listed ETB prices are temporary examples, not official hotel prices.
+                </p>
+                <div class="food-menu-toolbar">
                 <div class="food-category-filters" id="menuCategoryFilters" role="group" aria-label="Filter dining and refreshments by category">
                     <button class="food-filter is-active" type="button" data-menu-filter="All" aria-pressed="true">All</button>
-                    <button class="food-filter" type="button" data-menu-filter="Ethiopian Breakfast" aria-pressed="false">Ethiopian Breakfast</button>
-                    <button class="food-filter" type="button" data-menu-filter="Ethiopian Traditional Food" aria-pressed="false">Ethiopian Traditional Food</button>
-                    <button class="food-filter" type="button" data-menu-filter="Lunch &amp; Dinner" aria-pressed="false">Lunch &amp; Dinner</button>
-                    <button class="food-filter" type="button" data-menu-filter="Fast Food" aria-pressed="false">Fast Food</button>
-                    <button class="food-filter" type="button" data-menu-filter="Hot Drinks" aria-pressed="false">Hot Drinks</button>
-                    <button class="food-filter" type="button" data-menu-filter="Fresh Juices" aria-pressed="false">Fresh Juices</button>
-                    <button class="food-filter" type="button" data-menu-filter="Cold Drinks" aria-pressed="false">Cold Drinks</button>
-                    <button class="food-filter" type="button" data-menu-filter="Special Drinks" aria-pressed="false">Special Drinks</button>
+                </div>
+                <label class="food-menu-search" for="foodMenuSearch">
+                    Search the menu
+                    <input id="foodMenuSearch" type="search" autocomplete="off" placeholder="Search foods and drinks">
+                </label>
                 </div>
 
                 <div class="food-card-grid" id="foodMenu" aria-live="polite">
@@ -926,6 +972,12 @@
                     <div class="form-group" id="roomNumberGroup" hidden>
                         <label for="foodRoomNumber">Your room number *</label>
                         <input id="foodRoomNumber" name="roomNumber" type="text" maxlength="12" autocomplete="off" placeholder="Enter your assigned room number">
+                    </div>
+
+                    <div class="form-group">
+                        <label for="foodSpecialInstructions">Special instructions (optional)</label>
+                        <textarea id="foodSpecialInstructions" name="specialInstructions" rows="3" maxlength="500" aria-describedby="foodSpecialInstructionsHelp" placeholder="e.g. no onions, less spicy, or food allergy information"></textarea>
+                        <p class="form-note" id="foodSpecialInstructionsHelp">Up to 500 characters. Your instructions will be shared with restaurant and kitchen staff.</p>
                     </div>
 
                     <button class="btn btn-primary order-submit" id="submitFoodOrder" type="submit">Place Food Order</button>
@@ -1058,29 +1110,29 @@
                 >
 
                 <img
-                    src="https://images.unsplash.com/photo-1611892440504-42a792e24d32?auto=format&fit=crop&w=900&q=85"
-                    alt="Hotel bedroom"
+                    src="https://images.unsplash.com/photo-1505693416388-ac5ce068fe85?auto=format&fit=crop&w=900&q=85"
+                    alt="Hotel luxury bedroom lounge"
                     loading="lazy"
                     decoding="async"
                 >
 
                 <img
-                    src="https://images.unsplash.com/photo-1576013551627-0cc20b96c2a7?auto=format&fit=crop&w=900&q=85"
-                    alt="Swimming pool"
+                    src="https://images.unsplash.com/photo-1571896349842-33c89424de2d?auto=format&fit=crop&w=900&q=85"
+                    alt="Poolside terrace and courtyard"
                     loading="lazy"
                     decoding="async"
                 >
 
                 <img
-                    src="https://images.unsplash.com/photo-1414235077428-338989a2e8c0?auto=format&fit=crop&w=900&q=85"
-                    alt="Restaurant"
+                    src="https://images.unsplash.com/photo-1517248135467-4c7edcad34c4?auto=format&fit=crop&w=900&q=85"
+                    alt="Fine dining restaurant interior"
                     loading="lazy"
                     decoding="async"
                 >
 
                 <img
-                    src="https://images.unsplash.com/photo-1590490360182-c33d57733427?auto=format&fit=crop&w=900&q=85"
-                    alt="Deluxe room"
+                    src="https://images.unsplash.com/photo-1618773928121-c32242e63f39?auto=format&fit=crop&w=900&q=85"
+                    alt="Executive guest suite"
                     loading="lazy"
                     decoding="async"
                 >
@@ -1110,39 +1162,16 @@
             <div class="section-heading">
                 <p class="section-label">GUEST EXPERIENCES</p>
                 <h2 id="reviewsTitle">Guest Reviews &amp; Ratings</h2>
-                <p>Read feedback shared by our guests. New reviews are checked by the hotel before they appear.</p>
+                <p>Read verified guest experiences and see what makes a stay at Aderavanta special.</p>
             </div>
             <div class="reviews-summary" id="reviewsSummary" role="status" aria-live="polite">
                 Loading guest reviews…
             </div>
             <div class="review-list" id="reviewList" aria-live="polite"></div>
-            <form class="review-form" id="reviewForm">
-                <h3>Share your stay experience</h3>
-                <div class="form-row">
-                    <div class="form-group">
-                        <label for="reviewGuestName">Your name</label>
-                        <input id="reviewGuestName" name="guestName" type="text" minlength="2" maxlength="80" autocomplete="name" required>
-                    </div>
-                    <div class="form-group">
-                        <label for="reviewRating">Your rating</label>
-                        <select id="reviewRating" name="rating" required>
-                            <option value="">Choose a rating</option>
-                            <option value="5">5 — Excellent</option>
-                            <option value="4">4 — Very good</option>
-                            <option value="3">3 — Good</option>
-                            <option value="2">2 — Fair</option>
-                            <option value="1">1 — Poor</option>
-                        </select>
-                    </div>
-                </div>
-                <div class="form-group">
-                    <label for="reviewText">Tell us about your stay</label>
-                    <textarea id="reviewText" name="reviewText" rows="4" minlength="10" maxlength="1000" required></textarea>
-                </div>
-                <button class="btn btn-primary" type="submit">Submit review</button>
-                <p class="review-notice" id="reviewNotice" role="status" aria-live="polite"></p>
-                <small class="form-note">Reviews are published after hotel moderation.</small>
-            </form>
+            <div class="reviews-actions">
+                <a class="btn btn-outline" href="/reviews">Read all reviews</a>
+                <a class="btn btn-primary" href="/reviews#submit-review">Share feedback</a>
+            </div>
         </div>
     </section>
 
@@ -1276,7 +1305,7 @@
                 <a href="#gallery">Photo Gallery</a>
                 <a href="#contact">Contact Us</a>
                 <a href="#location">Our Location</a>
-                <a href="#reviews">Guest Reviews</a>
+                <a href="/reviews">Reviews &amp; Feedback</a>
                 <a href="/account">My Account</a>
 
             </div>
@@ -1316,6 +1345,34 @@
         </div>
 
     </footer>
+
+    <aside class="floating-cart-bar" id="floatingCartBar" aria-label="Floating restaurant cart status" aria-live="polite" hidden>
+        <div class="floating-cart-summary">
+            <span class="floating-cart-badge" id="floatingCartCount">0</span>
+            <span><strong id="floatingCartLabel">Your Restaurant Order</strong> · <span id="floatingCartTotal">0 ETB</span></span>
+        </div>
+        <a href="#restaurant-order" class="btn btn-primary floating-cart-jump" id="floatingCartJump">Review Order</a>
+    </aside>
+
+    <dialog class="agh-modal agh-modal--wide" id="roomQuickViewModal" aria-labelledby="roomQuickViewTitle">
+        <div class="agh-modal-header">
+            <h3 id="roomQuickViewTitle">Room Details</h3>
+            <button type="button" class="agh-modal-close" id="roomQuickViewClose" aria-label="Close room details">&times;</button>
+        </div>
+        <div class="agh-modal-body">
+            <img class="agh-modal-room-img" id="roomQuickViewImg" src="" alt="">
+            <p class="section-label" id="roomQuickViewTag"></p>
+            <p id="roomQuickViewDesc"></p>
+            <p class="room-rate" id="roomQuickViewRate"></p>
+            <p class="room-availability" id="roomQuickViewAvailability"></p>
+        </div>
+        <div class="agh-modal-footer">
+            <button type="button" class="btn btn-outline" id="roomQuickViewDismiss">Close</button>
+            <a href="#booking" class="btn btn-primary" id="roomQuickViewBookBtn">Book This Room</a>
+        </div>
+    </dialog>
+
+    <div class="agh-toast-stack" id="publicToastStack" aria-live="polite"></div>
 
     <button class="back-to-top" id="backToTop" type="button" aria-label="Back to top">
         ↑

@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="robots" content="noindex, nofollow">
+    <title>Staff Sign In | Aderavanta Grand Hotel</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Playfair+Display:wght@500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/style.css">
+</head>
+<body class="admin-page auth-portal-page">
+    <main class="container auth-portal-main">
+        <div class="auth-brand-banner">
+            <div class="auth-brand-mark">
+                <strong>ADERAVANTA</strong>
+                <span>GRAND HOTEL</span>
+            </div>
+            <a class="admin-home-link" href="/">← Aderavanta Grand Hotel</a>
+        </div>
+        <section class="auth-portal-card" aria-labelledby="staffLoginTitle">
+            <header class="admin-heading">
+                <p class="section-label">HOTEL OPERATIONS</p>
+                <h1 id="staffLoginTitle">Staff Sign In</h1>
+                <p>Sign in with your authorized hotel staff account.</p>
+            </header>
+
+            <form class="admin-login" id="adminLoginForm">
+                <label for="adminUsername">Username</label>
+                <input id="adminUsername" name="username" autocomplete="username" placeholder="Enter staff username" required>
+                <label for="adminPassword">Password</label>
+                <div class="password-field-wrap">
+                    <input id="adminPassword" name="password" type="password" autocomplete="current-password" placeholder="Enter your password" required>
+                    <button type="button" class="password-toggle-btn" id="toggleAdminPassword" aria-label="Show password" aria-pressed="false">Show</button>
+                </div>
+                <button class="btn btn-primary" id="adminLoginSubmitBtn" type="submit">Sign in</button>
+                <p class="admin-message" id="loginMessage" role="status" aria-live="polite"></p>
+            </form>
+        </section>
+    </main>
+    <script src="/admin/login.js" defer></script>
+</body>
+</html>
