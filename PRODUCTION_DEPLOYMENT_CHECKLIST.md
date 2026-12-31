@@ -1,6 +1,6 @@
 # PRODUCTION DEPLOYMENT CHECKLIST
 **Project:** Aderavanta Grand Hotel Management System  
-**Deployment Model:** Single Node.js Worker (`instances: 1`) + Nginx/Cloudflare TLS Proxy + Managed MySQL/MariaDB (`DB_SSL=true`)  
+**Deployment Model:** Single Node.js 24 Worker (`instances: 1`) + Render Persistent Disk (`/var/data/uploads/menu`) + DigitalOcean Managed MySQL (`DB_SSL=true`, `DB_PORT=25060`)  
 **Policy:** Complete every checkbox in sequence during an approved launch window. Never deploy demo data or enable live Chapa keys without explicit sign-off.
 
 ---
@@ -8,15 +8,17 @@
 ## 1. Environment & Secret Configuration
 - [ ] Populate production secrets from [.env.production.example](file:///C:/Users/USER/Desktop/grand/.env.production.example) (never commit `.env` or `.env.production`):
   - [ ] `NODE_ENV=production`
-  - [ ] `PORT=3000` (or platform-injected port behind TLS proxy)
+  - [ ] `PORT=10000` *(or Render-injected port)*
   - [ ] `TRUST_PROXY=true`
-  - [ ] `DB_HOST=<production-mysql-host>`, `DB_PORT=3306`, `DB_USER=agh_prod_app`, `DB_PASSWORD=<32-char-secret>`, `DB_NAME=hotel_reservation`, `DB_SSL=true`
+  - [ ] `DB_HOST=<digitalocean-mysql-host>`, `DB_PORT=25060`, `DB_USER=agh_prod_app`, `DB_PASSWORD=<32-char-secret>`, `DB_NAME=hotel_reservation`, `DB_SSL=true`, `DB_SSL_CA=<digitalocean-ca-certificate-pem>`
+  - [ ] `MENU_IMAGES_DIR=/var/data/uploads/menu`
   - [ ] `DEMO_DATA_MODE=false`, `ALLOW_DEMO_MENU_SEED=false`, `ALLOW_DEMO_ROOM_SEED=false`
   - [ ] `ADMIN_USERNAME=<prod-manager-username>`, `ADMIN_PASSWORD=<16-256-char-secret>`
   - [ ] `APP_BASE_URL=https://<hotel-domain>`
   - [ ] `CHAPA_SECRET_KEY=<sandbox-first-then-approved-live-key>`
   - [ ] `CHAPA_WEBHOOK_SECRET=<chapa-webhook-secret>`
-- [ ] Verify host CA trust store validates `DB_SSL=true` connection to production MySQL.
+- [ ] Add Render service's **shared regional outbound IP CIDRs** (from Render Dashboard → Connect → Outbound) to DigitalOcean Managed MySQL **Trusted Sources**.
+- [ ] Verify `DB_SSL_CA` validates DigitalOcean TLS cleanly with `rejectUnauthorized: true`.
 - [ ] Run strict preflight on target host:
   ```bash
   node scripts/production-preflight.js --strict-prod
@@ -25,17 +27,17 @@
 
 ---
 
-## 2. Database Pre-Flight & Migration
+## 2. Database Pre-Flight & Migration (`hotel_reservation` is currently at `24` tables / `3` migrations)
 - [ ] Capture pre-migration SHA-256 backup of `hotel_reservation` using `--result-file=` per [PRODUCTION_DATABASE_MIGRATION_PLAN.md](./PRODUCTION_DATABASE_MIGRATION_PLAN.md).
 - [ ] Verify restore test passes cleanly into an isolated database.
-- [ ] Boot Node application (`instances: 1`) to apply additive migrations `20261204_003`–`20261215_011`.
-- [ ] Confirm `hotel_reservation` shows `39` tables, `12` migrations, `54` foreign keys, `146` indexes, and `39/39 CHECK TABLE OK`.
+- [ ] Boot Node application (`instances: 1`) to apply additive migrations `20261204_003`–`20261231_012` (including `agh_sessions` persistent session store).
+- [ ] Confirm `hotel_reservation` shows **`40` tables**, **`13` migrations**, **`54` foreign keys**, **`149` indexes**, and **`40/40 CHECK TABLE OK`**.
 
 ---
 
 ## 3. Uploaded Menu Media Deployment (`uploads/menu/` — Git-Ignored)
-- [ ] Mount persistent host storage at `<app-root>/uploads/menu/` (survives container/release rebuilds).
-- [ ] Sync all **7** verified local JPEG files from development to persistent `uploads/menu/` and verify byte sizes & SHA-256 checksums:
+- [ ] Mount Render Persistent Disk (`1 GB` SSD) at **`/var/data/uploads/menu`** (`instances: 1` required; expect brief ~15–60s deploy swap downtime).
+- [ ] Seed all **7** verified local JPEG files from development to `/var/data/uploads/menu/` (`0o644`) and verify byte sizes & SHA-256 checksums:
 
 | Dish Name | Filename | Expected Bytes | SHA-256 Checksum |
 | --- | --- | ---: | --- |
@@ -54,9 +56,9 @@
 ## 4. TLS, Proxy, Process & Monitoring Configuration
 - [ ] Configure Nginx or Cloudflare Full (Strict) TLS 1.2+ forwarding `X-Forwarded-Proto: https` and `X-Forwarded-For`.
 - [ ] Enable `gzip` / `brotli` compression at Nginx/Cloudflare for HTML, CSS, and JS assets (`style.css`, `index.js`, `admin.js`).
-- [ ] Run Node under `systemd` / PM2 with strictly **`instances: 1`** (required by in-memory `adminSessions`/`customerSessions`).
-- [ ] Configure `GET https://<hotel-domain>/api/health` uptime monitoring (`60s` interval) expecting HTTP `200 {"status":"ok","database":"connected"}`.
-- [ ] Enable automated daily encrypted `mysqldump --result-file=` backups + off-host storage + monthly restore drill.
+- [ ] Run Render Web Service strictly as **`instances: 1`** (required by Persistent Disk `/var/data/uploads/menu` single-instance mount constraint and in-memory rate limiters; `agh_sessions` in MySQL preserves admin/customer login sessions across deploy restarts).
+- [ ] Configure Render Health Check Path `/api/health` (`60s` interval) expecting HTTP `200 {"status":"ok","database":"connected"}`.
+- [ ] Verify DigitalOcean daily backups + PITR, external UTF-8 `mysqldump --no-tablespaces --set-gtid-purged=OFF --result-file=` dumps, and off-host archive backup of `/var/data/uploads/menu`.
 
 ---
 

@@ -119,6 +119,22 @@ const ADMIN_SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const ADMIN_SESSION_IDLE_MS = 2 * 60 * 60 * 1000;
 const CUSTOMER_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const CUSTOMER_SESSION_IDLE_MS = 6 * 60 * 60 * 1000;
+const SESSION_ACTIVITY_SYNC_INTERVAL_MS = 60 * 1000;
+const BOOT_NODE_ENV = process.env.NODE_ENV;
+let sessionPersistenceOverride = null;
+
+function isSessionPersistenceActive() {
+    if (sessionPersistenceOverride !== null) return Boolean(sessionPersistenceOverride);
+    return BOOT_NODE_ENV === 'development' || BOOT_NODE_ENV === 'production';
+}
+
+function setSessionPersistenceForTests(enabled) {
+    sessionPersistenceOverride = enabled === null ? null : Boolean(enabled);
+}
+
+function hashSessionToken(sessionId) {
+    return crypto.createHash('sha256').update(String(sessionId || '')).digest('hex');
+}
 
 function resolveDatabaseSslConfig(environment = process.env) {
     if (String(environment.DB_SSL || '').toLowerCase() !== 'true') {
@@ -931,7 +947,28 @@ const schemaMigrations = [
             await helpers.ensureColumn(executor, 'agh_reviews', 'moderated_at', 'DATETIME NULL');
         }
     },
-    inventoryPhase53Migration
+    inventoryPhase53Migration,
+    {
+        version: '20261231_012_persistent_sessions',
+        description: 'Add MySQL-backed persistent session storage (agh_sessions) for admin and customer survival across restarts',
+        async up(executor) {
+            await executor.query(`
+                CREATE TABLE IF NOT EXISTS agh_sessions (
+                    token_hash CHAR(64) NOT NULL,
+                    session_scope ENUM('admin', 'customer') NOT NULL,
+                    subject_id BIGINT UNSIGNED NULL,
+                    payload_json JSON NOT NULL,
+                    expires_at_ms BIGINT UNSIGNED NOT NULL,
+                    last_activity_ms BIGINT UNSIGNED NOT NULL,
+                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                    PRIMARY KEY (token_hash),
+                    KEY ix_agh_sessions_scope_subject (session_scope, subject_id),
+                    KEY ix_agh_sessions_expires (expires_at_ms)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            `);
+        }
+    }
 ];
 
 function validSqlIdentifier(identifier) {
@@ -1208,25 +1245,147 @@ function verifyPassword(password, storedHash) {
     }
 }
 
-function readSessionFromMap(req, cookieName, sessionMap, idleTimeoutMs = 0) {
+async function persistSessionRecord(scope, sessionId, sessionRecord, subjectId = null) {
+    const sessionMap = scope === 'admin' ? adminSessions : customerSessions;
+    sessionMap.set(sessionId, sessionRecord);
+    if (!isSessionPersistenceActive()) return;
+    const payload = scope === 'admin'
+        ? { user: sessionRecord.user }
+        : { customer: sessionRecord.customer };
+    const normalizedSubjectId = Number.isSafeInteger(Number(subjectId)) && Number(subjectId) > 0
+        ? Number(subjectId)
+        : null;
+    await db.execute(
+        `INSERT INTO agh_sessions (token_hash, session_scope, subject_id, payload_json, expires_at_ms, last_activity_ms)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE
+            subject_id = VALUES(subject_id),
+            payload_json = VALUES(payload_json),
+            expires_at_ms = VALUES(expires_at_ms),
+            last_activity_ms = VALUES(last_activity_ms)`,
+        [
+            hashSessionToken(sessionId),
+            scope,
+            normalizedSubjectId,
+            JSON.stringify(payload),
+            sessionRecord.expiresAt,
+            sessionRecord.lastActivityAt
+        ]
+    );
+}
+
+async function deleteSessionRecord(scope, sessionId) {
+    if (!sessionId) return;
+    const sessionMap = scope === 'admin' ? adminSessions : customerSessions;
+    sessionMap.delete(sessionId);
+    if (!isSessionPersistenceActive()) return;
+    await db.execute(
+        'DELETE FROM agh_sessions WHERE token_hash = ? AND session_scope = ?',
+        [hashSessionToken(sessionId), scope]
+    );
+}
+
+async function revokeSessionsBySubject(scope, subjectId) {
+    const numericId = Number(subjectId);
+    if (!Number.isSafeInteger(numericId) || numericId <= 0) return;
+    const sessionMap = scope === 'admin' ? adminSessions : customerSessions;
+    for (const [token, session] of sessionMap.entries()) {
+        const entryId = scope === 'admin'
+            ? (session.user && session.user.id)
+            : (session.customer && session.customer.id);
+        if (Number(entryId) === numericId) {
+            sessionMap.delete(token);
+        }
+    }
+    if (!isSessionPersistenceActive()) return;
+    await db.execute(
+        'DELETE FROM agh_sessions WHERE session_scope = ? AND subject_id = ?',
+        [scope, numericId]
+    );
+}
+
+async function readPersistentSession(req, cookieName, scope, sessionMap, idleTimeoutMs = 0) {
     const sessionId = readCookie(req, cookieName);
-    const session = sessionMap.get(sessionId);
+    if (!sessionId) return null;
+
     const now = Date.now();
-    if (!sessionId || !session || session.expiresAt <= now ||
-        (idleTimeoutMs > 0 && session.lastActivityAt && (now - session.lastActivityAt > idleTimeoutMs))) {
-        if (sessionId) sessionMap.delete(sessionId);
+    const cached = sessionMap.get(sessionId);
+    if (cached) {
+        if (cached.expiresAt <= now ||
+            (idleTimeoutMs > 0 && cached.lastActivityAt && (now - cached.lastActivityAt > idleTimeoutMs))) {
+            await deleteSessionRecord(scope, sessionId);
+            return null;
+        }
+        cached.lastActivityAt = now;
+        if (isSessionPersistenceActive() &&
+            (!cached.lastPersistedActivityAt || now - cached.lastPersistedActivityAt >= SESSION_ACTIVITY_SYNC_INTERVAL_MS)) {
+            cached.lastPersistedActivityAt = now;
+            await db.execute(
+                'UPDATE agh_sessions SET last_activity_ms = ? WHERE token_hash = ? AND session_scope = ?',
+                [now, hashSessionToken(sessionId), scope]
+            );
+        }
+        return { sessionId, ...cached };
+    }
+
+    if (!isSessionPersistenceActive()) return null;
+
+    const [rows] = await db.execute(
+        `SELECT payload_json AS payloadJson, expires_at_ms AS expiresAtMs, last_activity_ms AS lastActivityMs
+         FROM agh_sessions
+         WHERE token_hash = ? AND session_scope = ?
+         LIMIT 1`,
+        [hashSessionToken(sessionId), scope]
+    );
+    const row = rows[0];
+    if (!row) return null;
+
+    const expiresAt = Number(row.expiresAtMs);
+    const lastActivityAt = Number(row.lastActivityMs);
+    if (!Number.isFinite(expiresAt) || expiresAt <= now ||
+        (idleTimeoutMs > 0 && Number.isFinite(lastActivityAt) && (now - lastActivityAt > idleTimeoutMs))) {
+        await deleteSessionRecord(scope, sessionId);
         return null;
     }
-    session.lastActivityAt = now;
-    return { sessionId, ...session };
+
+    let parsedPayload;
+    try {
+        parsedPayload = typeof row.payloadJson === 'string'
+            ? JSON.parse(row.payloadJson)
+            : row.payloadJson;
+    } catch (error) {
+        await deleteSessionRecord(scope, sessionId);
+        return null;
+    }
+
+    const validShape = scope === 'admin'
+        ? (parsedPayload && parsedPayload.user && typeof parsedPayload.user.username === 'string')
+        : (parsedPayload && parsedPayload.customer && Number.isSafeInteger(Number(parsedPayload.customer.id)));
+    if (!validShape) {
+        await deleteSessionRecord(scope, sessionId);
+        return null;
+    }
+
+    const hydrated = {
+        ...parsedPayload,
+        expiresAt,
+        lastActivityAt: now,
+        lastPersistedActivityAt: now
+    };
+    sessionMap.set(sessionId, hydrated);
+    await db.execute(
+        'UPDATE agh_sessions SET last_activity_ms = ? WHERE token_hash = ? AND session_scope = ?',
+        [now, hashSessionToken(sessionId), scope]
+    );
+    return { sessionId, ...hydrated };
 }
 
-function getSession(req) {
-    return readSessionFromMap(req, 'agh_admin_session', adminSessions, ADMIN_SESSION_IDLE_MS);
+async function getSession(req) {
+    return readPersistentSession(req, 'agh_admin_session', 'admin', adminSessions, ADMIN_SESSION_IDLE_MS);
 }
 
-function getCustomerSession(req) {
-    return readSessionFromMap(req, 'agh_customer_session', customerSessions, CUSTOMER_SESSION_IDLE_MS);
+async function getCustomerSession(req) {
+    return readPersistentSession(req, 'agh_customer_session', 'customer', customerSessions, CUSTOMER_SESSION_IDLE_MS);
 }
 
 function setSessionCookie(res, cookieName, sessionId, maxAgeMs) {
@@ -1384,18 +1543,26 @@ async function resolveOrderCustomerId(executor, orderId) {
     return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
-function requireAdmin(req, res, next) {
-    const session = getSession(req);
-    if (!session) return fail(res, 401, 'Administrator sign-in is required.');
-    req.staffUser = session.user;
-    next();
+async function requireAdmin(req, res, next) {
+    try {
+        const session = await getSession(req);
+        if (!session) return fail(res, 401, 'Administrator sign-in is required.');
+        req.staffUser = session.user;
+        next();
+    } catch (error) {
+        next(error);
+    }
 }
 
-function requireCustomer(req, res, next) {
-    const session = getCustomerSession(req);
-    if (!session) return fail(res, 401, 'Customer sign-in is required.');
-    req.customerUser = session.customer;
-    next();
+async function requireCustomer(req, res, next) {
+    try {
+        const session = await getCustomerSession(req);
+        if (!session) return fail(res, 401, 'Customer sign-in is required.');
+        req.customerUser = session.customer;
+        next();
+    } catch (error) {
+        next(error);
+    }
 }
 
 function requireRole(...roles) {
@@ -1501,19 +1668,27 @@ app.get('/menu-images/:filename', (req, res, next) => {
         next(error);
     });
 });
-app.get('/admin/login', (req, res) => {
-    res.set('Cache-Control', 'no-store');
-    if (getSession(req)) return res.redirect(302, '/admin');
-    res.sendFile(path.join(__dirname, 'admin-login.html'));
+app.get('/admin/login', async (req, res, next) => {
+    try {
+        res.set('Cache-Control', 'no-store');
+        if (await getSession(req)) return res.redirect(302, '/admin');
+        res.sendFile(path.join(__dirname, 'admin-login.html'));
+    } catch (error) {
+        next(error);
+    }
 });
 app.get('/admin/login.js', (req, res) => {
     res.set('Cache-Control', 'no-store');
     res.sendFile(path.join(__dirname, 'admin-login.js'));
 });
-app.get('/admin', (req, res) => {
-    res.set('Cache-Control', 'no-store');
-    if (!getSession(req)) return res.redirect(302, '/admin/login');
-    res.sendFile(path.join(__dirname, 'admin.html'));
+app.get('/admin', async (req, res, next) => {
+    try {
+        res.set('Cache-Control', 'no-store');
+        if (!await getSession(req)) return res.redirect(302, '/admin/login');
+        res.sendFile(path.join(__dirname, 'admin.html'));
+    } catch (error) {
+        next(error);
+    }
 });
 app.get('/admin.html', requireAdmin, (req, res) => {
     res.set('Cache-Control', 'no-store');
@@ -1534,15 +1709,11 @@ app.get('/api/health', async (req, res) => {
 });
 
 app.get('/api/test-db', async (req, res, next) => {
-    if (process.env.NODE_ENV === 'production' && !getSession(req)) {
-        try {
+    try {
+        if (process.env.NODE_ENV === 'production' && !await getSession(req)) {
             await db.query('SELECT 1');
             return res.json({ success: true });
-        } catch (error) {
-            return next(error);
         }
-    }
-    try {
         const [rows] = await db.query('SELECT NOW() AS currentTime');
         res.json({ success: true, databaseTime: rows[0].currentTime });
     } catch (error) {
@@ -1685,7 +1856,7 @@ app.post('/api/bookings', async (req, res, next) => {
             return fail(res, 400, 'The booking total is outside the supported range.');
         }
         const bookingReference = createReference('AGH');
-        const customerSession = getCustomerSession(req);
+        const customerSession = await getCustomerSession(req);
         const [insert] = await connection.execute(
             `INSERT INTO agh_bookings
                 (booking_reference, customer_name, phone, email, room_type, assigned_floor,
@@ -1949,7 +2120,7 @@ app.post('/api/orders', async (req, res, next) => {
         }
         const totalPrice = totalPriceCents / 100;
         const orderNumber = createReference('FOOD');
-        const customerSession = getCustomerSession(req);
+        const customerSession = await getCustomerSession(req);
         const [insert] = await connection.execute(
             `INSERT INTO agh_restaurant_orders
                 (order_number, customer_name, phone, service_type, room_number, table_number, total_price, special_instructions)
@@ -2207,8 +2378,8 @@ app.post('/api/customer/reviews', requireCustomer, async (req, res, next) => {
     }
 });
 
-function createCustomerSession(res, customer, previousSessionId = '') {
-    if (previousSessionId) customerSessions.delete(previousSessionId);
+async function createCustomerSession(res, customer, previousSessionId = '') {
+    if (previousSessionId) await deleteSessionRecord('customer', previousSessionId);
     pruneExpiredSessions(customerSessions);
     const sessionId = crypto.randomBytes(32).toString('hex');
     const maxAgeMs = CUSTOMER_SESSION_TTL_MS;
@@ -2219,11 +2390,12 @@ function createCustomerSession(res, customer, previousSessionId = '') {
         email: customer.email,
         phone: customer.phone
     };
-    customerSessions.set(sessionId, {
+    await persistSessionRecord('customer', sessionId, {
         expiresAt: now + maxAgeMs,
         lastActivityAt: now,
+        lastPersistedActivityAt: now,
         customer: publicCustomer
-    });
+    }, publicCustomer.id);
     setSessionCookie(res, 'agh_customer_session', sessionId, maxAgeMs);
     return publicCustomer;
 }
@@ -2251,7 +2423,7 @@ app.post('/api/customer/register', async (req, res, next) => {
              VALUES (?, ?, ?, ?)`,
             [fullName.trim(), normalizedEmail, phone.trim(), hashPassword(password)]
         );
-        const customer = createCustomerSession(res, {
+        const customer = await createCustomerSession(res, {
             id: Number(result.insertId),
             fullName: fullName.trim(),
             email: normalizedEmail,
@@ -2292,24 +2464,32 @@ app.post('/api/customer/login', async (req, res, next) => {
         }
         customerLoginAttempts.delete(req.ip);
         customerAccountAttempts.delete(normalizedEmail);
-        const customer = createCustomerSession(res, account, readCookie(req, 'agh_customer_session'));
+        const customer = await createCustomerSession(res, account, readCookie(req, 'agh_customer_session'));
         res.json({ authenticated: true, customer });
     } catch (error) {
         next(error);
     }
 });
 
-app.post('/api/customer/logout', (req, res) => {
-    const sessionId = readCookie(req, 'agh_customer_session');
-    if (sessionId) customerSessions.delete(sessionId);
-    clearSessionCookie(res, 'agh_customer_session');
-    res.json({ authenticated: false });
+app.post('/api/customer/logout', async (req, res, next) => {
+    try {
+        const sessionId = readCookie(req, 'agh_customer_session');
+        if (sessionId) await deleteSessionRecord('customer', sessionId);
+        clearSessionCookie(res, 'agh_customer_session');
+        res.json({ authenticated: false });
+    } catch (error) {
+        next(error);
+    }
 });
 
-app.get('/api/customer/session', (req, res) => {
-    const session = getCustomerSession(req);
-    if (!session) return res.json({ authenticated: false });
-    res.json({ authenticated: true, customer: session.customer });
+app.get('/api/customer/session', async (req, res, next) => {
+    try {
+        const session = await getCustomerSession(req);
+        if (!session) return res.json({ authenticated: false });
+        res.json({ authenticated: true, customer: session.customer });
+    } catch (error) {
+        next(error);
+    }
 });
 
 app.patch('/api/customer/profile', requireCustomer, async (req, res, next) => {
@@ -2324,6 +2504,11 @@ app.patch('/api/customer/profile', requireCustomer, async (req, res, next) => {
         );
         req.customerUser.fullName = fullName.trim();
         req.customerUser.phone = phone.trim();
+        const sessionId = readCookie(req, 'agh_customer_session');
+        const cached = sessionId ? customerSessions.get(sessionId) : null;
+        if (sessionId && cached) {
+            await persistSessionRecord('customer', sessionId, cached, req.customerUser.id);
+        }
         res.json({ saved: true, customer: req.customerUser });
     } catch (error) {
         next(error);
@@ -2349,12 +2534,8 @@ app.patch('/api/customer/password', requireCustomer, async (req, res, next) => {
             'UPDATE agh_customers SET password_hash = ? WHERE id = ?',
             [hashPassword(newPassword), req.customerUser.id]
         );
-        for (const [token, session] of customerSessions.entries()) {
-            if (session.customer.id === req.customerUser.id) {
-                customerSessions.delete(token);
-            }
-        }
-        createCustomerSession(res, req.customerUser);
+        await revokeSessionsBySubject('customer', req.customerUser.id);
+        await createCustomerSession(res, req.customerUser);
         res.json({ saved: true });
     } catch (error) {
         next(error);
@@ -3631,23 +3812,22 @@ app.post('/api/admin/login', async (req, res, next) => {
     loginAttempts.delete(req.ip);
     adminAccountAttempts.delete(normalizedUsername);
     const prevAdminToken = readCookie(req, 'agh_admin_session');
-    if (prevAdminToken) adminSessions.delete(prevAdminToken);
+    if (prevAdminToken) await deleteSessionRecord('admin', prevAdminToken);
     pruneExpiredSessions(adminSessions);
     const sessionId = crypto.randomBytes(32).toString('hex');
     const now = Date.now();
-    adminSessions.set(sessionId, {
-        expiresAt: now + ADMIN_SESSION_TTL_MS,
-        lastActivityAt: now,
-        user: staffUser
-    });
+    try {
+        await persistSessionRecord('admin', sessionId, {
+            expiresAt: now + ADMIN_SESSION_TTL_MS,
+            lastActivityAt: now,
+            lastPersistedActivityAt: now,
+            user: staffUser
+        }, staffUser.id);
+    } catch (error) {
+        return next(error);
+    }
     logSecurityEvent('admin_login_success', { ip: req.ip, username: staffUser.username, role: staffUser.role });
-    res.cookie('agh_admin_session', sessionId, {
-        httpOnly: true,
-        secure: process.env.NODE_ENV === 'production',
-        sameSite: 'strict',
-        path: '/',
-        maxAge: ADMIN_SESSION_TTL_MS
-    });
+    setSessionCookie(res, 'agh_admin_session', sessionId, ADMIN_SESSION_TTL_MS);
     res.json({
         authenticated: true,
         user: {
@@ -3658,28 +3838,31 @@ app.post('/api/admin/login', async (req, res, next) => {
     });
 });
 
-app.post('/api/admin/logout', requireAdmin, (req, res) => {
-    adminSessions.delete(readCookie(req, 'agh_admin_session'));
-    res.clearCookie('agh_admin_session', {
-        httpOnly: true,
-        secure: process.env.NODE_ENV === 'production',
-        sameSite: 'strict',
-        path: '/'
-    });
-    res.json({ authenticated: false });
+app.post('/api/admin/logout', requireAdmin, async (req, res, next) => {
+    try {
+        await deleteSessionRecord('admin', readCookie(req, 'agh_admin_session'));
+        clearSessionCookie(res, 'agh_admin_session');
+        res.json({ authenticated: false });
+    } catch (error) {
+        next(error);
+    }
 });
 
-app.get('/api/admin/session', (req, res) => {
-    const session = getSession(req);
-    if (!session) return res.json({ authenticated: false });
-    res.json({
-        authenticated: true,
-        user: {
-            username: session.user.username,
-            fullName: session.user.fullName,
-            role: session.user.role
-        }
-    });
+app.get('/api/admin/session', async (req, res, next) => {
+    try {
+        const session = await getSession(req);
+        if (!session) return res.json({ authenticated: false });
+        res.json({
+            authenticated: true,
+            user: {
+                username: session.user.username,
+                fullName: session.user.fullName,
+                role: session.user.role
+            }
+        });
+    } catch (error) {
+        next(error);
+    }
 });
 
 app.use('/api/admin', requireAdmin);
@@ -3934,9 +4117,19 @@ app.patch('/api/admin/staff/:id', requireRole('manager'), async (req, res, next)
         if (!await existsWhenUnchanged(result, 'SELECT id FROM agh_staff WHERE id = ?', [id])) {
             return fail(res, 404, 'Staff account not found.');
         }
-        for (const [token, session] of adminSessions.entries()) {
-            if (session.user.id === id && (!active || Boolean(password) || session.user.role !== role)) {
-                adminSessions.delete(token);
+        if (!active || Boolean(password)) {
+            await revokeSessionsBySubject('admin', id);
+        } else {
+            for (const [token, session] of adminSessions.entries()) {
+                if (session.user.id === id && session.user.role !== role) {
+                    await deleteSessionRecord('admin', token);
+                }
+            }
+            if (isSessionPersistenceActive()) {
+                await db.execute(
+                    "DELETE FROM agh_sessions WHERE session_scope = 'admin' AND subject_id = ? AND JSON_UNQUOTE(JSON_EXTRACT(payload_json, '$.user.role')) <> ?",
+                    [id, role]
+                );
             }
         }
         res.json({ saved: true });
@@ -8434,11 +8627,7 @@ app.patch('/api/admin/customers/:id', requireRole('manager', 'reception'), async
         await connection.commit();
 
         if (!active) {
-            for (const [token, session] of customerSessions.entries()) {
-                if (session.customer && Number(session.customer.id) === id) {
-                    customerSessions.delete(token);
-                }
-            }
+            await revokeSessionsBySubject('customer', id);
         }
         res.json({ saved: true, id, active });
     } catch (error) {
@@ -9908,6 +10097,8 @@ module.exports = {
     db,
     adminSessions,
     customerSessions,
+    hashSessionToken,
+    setSessionPersistenceForTests,
     chapaClient,
     createNotification
 };

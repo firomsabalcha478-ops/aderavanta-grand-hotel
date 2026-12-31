@@ -1,7 +1,7 @@
 # PRODUCTION DATABASE MIGRATION PLAN
 **Project:** Aderavanta Grand Hotel Management System  
 **Target Database:** `hotel_reservation` (Production — **UNTOUCHED UNTIL EXPLICIT APPROVAL**)  
-**Reference Development Schema:** `hotel_reservation_dev` (`39` tables, `12` migrations, `54` foreign keys, `146` indexes)
+**Reference Development Schema:** `hotel_reservation_dev` (`40` tables, `13` migrations, `54` foreign keys, `149` indexes)
 
 ---
 
@@ -9,12 +9,12 @@
 
 | Metric | Production (`hotel_reservation`) | Development (`hotel_reservation_dev`) | Delta Requiring Migration |
 | --- | --- | --- | --- |
-| **Applied Migrations (`agh_schema_migrations`)** | `3` (`20261203_000`–`20261203_002`) | `12` (`20261203_000`–`20261215_011`) | **`9` pending additive migrations (`003`–`011`)** |
-| **Tables** | `24` (`CHECK TABLE` `24/24 OK`) | `39` (`CHECK TABLE` `39/39 OK`) | **`15` new tables** |
+| **Applied Migrations (`agh_schema_migrations`)** | `3` (`20261203_000`–`20261203_002`) | `13` (`20261203_000`–`20261231_012`) | **`10` pending additive migrations (`003`–`012`)** |
+| **Tables** | `24` (`CHECK TABLE` `24/24 OK`) | `40` (`CHECK TABLE` `40/40 OK`) | **`16` new tables** |
 | **Foreign Keys** | `28` | `54` | **`26` new foreign-key constraints** |
-| **Indexes** | `75` | `146` | **`71` new indexes (`10` on existing tables + `61` on new tables)** |
+| **Indexes** | `75` | `149` | **`74` new indexes (`10` on existing tables + `64` on new tables)** |
 
-### 1.1 Pending Migrations to Apply (`003`–`011`)
+### 1.1 Pending Migrations to Apply (`003`–`012`) — *Not Applied to Production Yet*
 1. `20261204_003_inventory_procurement` — Creates inventory, supplier, purchase order, goods receipt, invoice, and supplier payment tables.
 2. `20261204_004_restaurant_menu_management` — Adds `agh_menu_categories`, `is_available`/`is_demo`/`demo_key`, and upgrades `agh_menu_items.price` (`int(10) unsigned` → `decimal(12,2) unsigned`), `agh_restaurant_orders.total_price` (`bigint(20) unsigned` → `decimal(22,2) unsigned`), and `agh_restaurant_order_items.unit_price` (`int(10) unsigned` → `decimal(12,2) unsigned`).
 3. `20261204_005_restaurant_order_special_instructions` — Adds nullable `agh_restaurant_orders.special_instructions VARCHAR(500)`.
@@ -24,12 +24,14 @@
 7. `20261206_009_phase8_finance_integration` — Adds `idempotency_key`/`request_hash` and unique constraints (`uq_agh_payments_idempotency`, `uq_agh_expenses_idempotency`) to `agh_payments` and `agh_expenses`.
 8. `20261206_010_phase8_notifications_feedback` — Adds `read_by` + `ix_agh_notif_ref` to `agh_notifications` and `moderated_by`/`moderated_at` to `agh_reviews`.
 9. `20261215_011_phase53_inventory_dept_expense` — Adds optional department scoping on `agh_inventory_categories` and expense linkage (`fk_agh_po_expense`) on `agh_purchase_orders`.
+10. `20261231_012_persistent_sessions` — Adds MySQL-backed persistent session table `agh_sessions` (SHA-256 `token_hash` `PRIMARY KEY`, `session_scope`, `subject_id`, `payload_json`, `expires_at_ms`, `last_activity_ms`, indexes `ix_agh_sessions_scope_subject` and `ix_agh_sessions_expires`) for admin and customer sessions across restarts.
 
-### 1.2 All 15 Tables Created by Migrations `003`–`011`
+### 1.2 All 16 Tables Created by Migrations `003`–`012`
 - Inventory & Procurement (`11`): `agh_inventory_categories`, `agh_inventory_items`, `agh_inventory_transactions`, `agh_inventory_alerts`, `agh_suppliers`, `agh_purchase_orders`, `agh_purchase_order_items`, `agh_goods_received_notes`, `agh_goods_received_items`, `agh_supplier_invoices`, `agh_supplier_payments`
 - Menu (`1`): `agh_menu_categories`
 - Notifications (`1`): `agh_notifications`
 - Room Operations (`2`): `agh_room_inspections`, `agh_room_status_history`
+- Sessions (`1`): `agh_sessions`
 
 ### 1.3 New Columns on Existing Tables (`24` Columns) & Type Upgrades (`3` Columns)
 - `agh_bookings`: `checked_in_at`, `checked_in_by`, `checked_out_at`, `checked_out_by` + `ix_agh_bookings_dates_status`
@@ -64,10 +66,10 @@
 1. Confirm maintenance window and block public ingress via reverse proxy.
 2. Verify `.env` / platform secret store passes `node scripts/production-preflight.js --strict-prod` (`DB_NAME=hotel_reservation`, `NODE_ENV=production`, `DB_SSL=true`, `DEMO_DATA_MODE=false`).
 3. Ensure DB migration credentials have temporary `CREATE, ALTER, INDEX, REFERENCES` permissions on `hotel_reservation.*`.
-4. Start the Node server once (`NODE_ENV=production node server.js`) so `server.js` runs idempotent startup migrations `20261204_003`–`20261215_011`.
+4. Start the Node server once (`NODE_ENV=production node server.js`) so `server.js` runs idempotent startup migrations `20261204_003`–`20261231_012` (remember to grant `CREATE, ALTER, INDEX, REFERENCES` for migration step only).
 5. Verify post-migration state:
-   - `agh_schema_migrations` contains `12` rows (`20261203_000` through `20261215_011`).
-   - `SHOW TABLES` returns `39` tables.
-   - `CHECK TABLE` passes `OK` on all `39` tables.
+   - `agh_schema_migrations` contains `13` rows (`20261203_000` through `20261231_012`).
+   - `SHOW TABLES` returns `40` tables (including `agh_sessions`).
+   - `CHECK TABLE` passes `OK` on all `40` tables (`54` foreign keys, `149` indexes).
 6. Switch runtime DB user to least-privilege `agh_prod_app` (`SELECT, INSERT, UPDATE, DELETE`) once migrations are verified.
 7. Execute [PRODUCTION_ROLLBACK_PLAN.md](./PRODUCTION_ROLLBACK_PLAN.md) immediately if any migration error occurs.

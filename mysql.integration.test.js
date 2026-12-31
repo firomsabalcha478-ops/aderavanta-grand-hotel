@@ -8,6 +8,9 @@ const {
     ensureColumn,
     assertDatabaseConfiguration,
     db,
+    adminSessions,
+    customerSessions,
+    hashSessionToken,
     chapaClient
 } = require('./server');
 
@@ -2201,5 +2204,214 @@ test('Phase 8.5 notifications, deduplication, customer isolation, inventory aler
         }
         if (customerBId) await db.execute('DELETE FROM agh_customers WHERE id = ?', [customerBId]);
         await db.execute('DELETE FROM agh_audit_logs WHERE actor_username IN (?, ?)', [mgrUser, kitUser]);
+    }
+});
+
+test('Stage 2.5 MySQL persistent sessions survive cache clears and revoke on logout or deactivation in live MySQL', async () => {
+    const unique = `${Date.now()}${Math.floor(Math.random() * 1000)}`;
+    const email = `p25-session-${unique}@example.com`;
+    let customerId = null;
+    const tokenHashesToClean = [];
+
+    try {
+        const [migRows] = await db.execute(
+            "SELECT version FROM agh_schema_migrations WHERE version = '20261231_012_persistent_sessions'"
+        );
+        assert.equal(migRows.length, 1);
+
+        const mgrLogin = await fetch(`${baseUrl}/api/admin/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                username: process.env.ADMIN_USERNAME,
+                password: process.env.ADMIN_PASSWORD
+            })
+        });
+        assert.equal(mgrLogin.status, 200);
+        const mgrSetCookie = mgrLogin.headers.get('set-cookie');
+        assert.match(mgrSetCookie, /HttpOnly/i);
+        assert.match(mgrSetCookie, /SameSite=Strict/i);
+        const mgrCookie = mgrSetCookie.split(';')[0];
+        const mgrToken = mgrCookie.split('=')[1];
+        const mgrHash = hashSessionToken(mgrToken);
+        tokenHashesToClean.push(mgrHash);
+
+        const [adminDbRows] = await db.execute(
+            "SELECT session_scope AS scope FROM agh_sessions WHERE token_hash = ?",
+            [mgrHash]
+        );
+        assert.equal(adminDbRows.length, 1);
+        assert.equal(adminDbRows[0].scope, 'admin');
+
+        // Clear L1 cache to simulate Render container restart
+        adminSessions.clear();
+        const adminAfterClear = await fetch(`${baseUrl}/api/admin/session`, {
+            headers: { Cookie: mgrCookie }
+        });
+        assert.equal((await adminAfterClear.json()).authenticated, true);
+
+        const custReg = await fetch(`${baseUrl}/api/customer/register`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                fullName: 'Stage 25 Guest',
+                email,
+                phone: '+251 911 444 555',
+                password: 'StrongSession25Pass!'
+            })
+        });
+        assert.equal(custReg.status, 201);
+        const custBody = await custReg.json();
+        customerId = custBody.customer.id;
+        const custCookie = custReg.headers.get('set-cookie').split(';')[0];
+        const custToken = custCookie.split('=')[1];
+        const custHash = hashSessionToken(custToken);
+        tokenHashesToClean.push(custHash);
+
+        customerSessions.clear();
+        const custAfterClear = await fetch(`${baseUrl}/api/customer/session`, {
+            headers: { Cookie: custCookie }
+        });
+        const custRecovered = await custAfterClear.json();
+        assert.equal(custRecovered.authenticated, true);
+        assert.equal(custRecovered.customer.email, email);
+
+        // Manager deactivates customer -> must revoke persisted DB session even across cleared cache
+        const deactRes = await fetch(`${baseUrl}/api/admin/customers/${customerId}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json', Cookie: mgrCookie },
+            body: JSON.stringify({ active: false })
+        });
+        assert.equal(deactRes.status, 200);
+        const [postDeactDb] = await db.execute(
+            'SELECT token_hash FROM agh_sessions WHERE token_hash = ?',
+            [custHash]
+        );
+        assert.equal(postDeactDb.length, 0);
+        assert.deepEqual(
+            await (await fetch(`${baseUrl}/api/customer/session`, { headers: { Cookie: custCookie } })).json(),
+            { authenticated: false }
+        );
+
+        const adminLogout = await fetch(`${baseUrl}/api/admin/logout`, {
+            method: 'POST',
+            headers: { Cookie: mgrCookie }
+        });
+        assert.equal(adminLogout.status, 200);
+        const [postLogoutDb] = await db.execute(
+            'SELECT token_hash FROM agh_sessions WHERE token_hash = ?',
+            [mgrHash]
+        );
+        assert.equal(postLogoutDb.length, 0);
+    } finally {
+        for (const h of tokenHashesToClean) {
+            await db.execute('DELETE FROM agh_sessions WHERE token_hash = ?', [h]);
+        }
+        if (customerId) {
+            await db.execute('DELETE FROM agh_customers WHERE id = ?', [customerId]);
+        }
+        await db.execute('DELETE FROM agh_audit_logs WHERE target_type = ? AND target_id = ?', ['customer', String(customerId || '')]);
+    }
+});
+
+test('Stage 2.7 staff role change revocation across L1 + MySQL and readPersistentSession outage recovery in live MySQL', async () => {
+    const unique = `${Date.now()}${Math.floor(Math.random() * 1000)}`;
+    const staffUsername = `p27role.${unique}`;
+    const staffPassword = `Stage27Role!${unique}`;
+    let staffId = null;
+    const tokenHashesToClean = [];
+    const originalExecute = db.execute;
+    const originalConsoleError = console.error;
+
+    try {
+        const mgrLogin = await fetch(`${baseUrl}/api/admin/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                username: process.env.ADMIN_USERNAME,
+                password: process.env.ADMIN_PASSWORD
+            })
+        });
+        assert.equal(mgrLogin.status, 200);
+        const mgrCookie = mgrLogin.headers.get('set-cookie').split(';')[0];
+        tokenHashesToClean.push(hashSessionToken(mgrCookie.split('=')[1]));
+
+        const staffCreate = await fetch(`${baseUrl}/api/admin/staff`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: mgrCookie },
+            body: JSON.stringify({
+                username: staffUsername,
+                fullName: 'Stage 27 Staff',
+                role: 'reception',
+                password: staffPassword
+            })
+        });
+        assert.equal(staffCreate.status, 201);
+        staffId = (await staffCreate.json()).id;
+        createdStaffUsernames.push(staffUsername);
+
+        const staffLogin1 = await fetch(`${baseUrl}/api/admin/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username: staffUsername, password: staffPassword })
+        });
+        assert.equal(staffLogin1.status, 200);
+        const oldCookie = staffLogin1.headers.get('set-cookie').split(';')[0];
+        const oldHash = hashSessionToken(oldCookie.split('=')[1]);
+        tokenHashesToClean.push(oldHash);
+
+        // Verify reception access before role change, then clear L1 cache to test DB revocation path too
+        assert.equal((await fetch(`${baseUrl}/api/admin/rooms`, { headers: { Cookie: oldCookie } })).status, 200);
+        adminSessions.clear();
+
+        const rolePatch = await fetch(`${baseUrl}/api/admin/staff/${staffId}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json', Cookie: mgrCookie },
+            body: JSON.stringify({ fullName: 'Stage 27 Staff', role: 'kitchen', active: true })
+        });
+        assert.equal(rolePatch.status, 200);
+
+        const [remainingOldRows] = await db.execute(
+            'SELECT token_hash FROM agh_sessions WHERE token_hash = ?',
+            [oldHash]
+        );
+        assert.equal(remainingOldRows.length, 0);
+        assert.equal((await fetch(`${baseUrl}/api/admin/rooms`, { headers: { Cookie: oldCookie } })).status, 401);
+
+        const staffLogin2 = await fetch(`${baseUrl}/api/admin/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username: staffUsername, password: staffPassword })
+        });
+        assert.equal(staffLogin2.status, 200);
+        const newCookie = staffLogin2.headers.get('set-cookie').split(';')[0];
+        tokenHashesToClean.push(hashSessionToken(newCookie.split('=')[1]));
+        assert.equal((await staffLogin2.json()).user.role, 'kitchen');
+        assert.equal((await fetch(`${baseUrl}/api/admin/menu`, { headers: { Cookie: newCookie } })).status, 200);
+        assert.equal((await fetch(`${baseUrl}/api/admin/rooms`, { headers: { Cookie: newCookie } })).status, 403);
+
+        // Controlled DB outage during readPersistentSession()
+        adminSessions.clear();
+        console.error = () => {};
+        db.execute = async () => {
+            const err = new Error('Simulated DB outage internal_host=mysql.internal');
+            err.code = 'ECONNRESET';
+            throw err;
+        };
+        const outageRes = await fetch(`${baseUrl}/api/admin/menu`, { headers: { Cookie: newCookie } });
+        assert.equal(outageRes.status, 500);
+        assert.doesNotMatch(await outageRes.text(), /mysql\.internal|ECONNRESET/);
+
+        // Restore DB connection -> valid persisted session recovers cleanly
+        db.execute = originalExecute;
+        console.error = originalConsoleError;
+        const recoveryRes = await fetch(`${baseUrl}/api/admin/menu`, { headers: { Cookie: newCookie } });
+        assert.equal(recoveryRes.status, 200);
+    } finally {
+        db.execute = originalExecute;
+        console.error = originalConsoleError;
+        for (const h of tokenHashesToClean) {
+            await db.execute('DELETE FROM agh_sessions WHERE token_hash = ?', [h]);
+        }
     }
 });

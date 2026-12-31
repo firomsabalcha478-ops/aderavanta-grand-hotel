@@ -18,6 +18,8 @@ const {
     db,
     adminSessions,
     customerSessions,
+    hashSessionToken,
+    setSessionPersistenceForTests,
     chapaClient,
     createNotification
 } = require('./server');
@@ -7283,5 +7285,438 @@ test('Phase 17 Render and DigitalOcean hosting compatibility configures Node 24,
         'DB_PASSWORD=', 'DB_SSL=', 'DB_SSL_CA=', 'MENU_IMAGES_DIR='
     ]) {
         assert.ok(envTemplate.includes(key), `.env.production.example must document ${key}`);
+    }
+});
+
+test('Stage 2.5 MySQL-backed persistent sessions hash tokens, survive cache clears, preserve cookie protections, and revoke cleanly', async () => {
+    const migration = schemaMigrations.find(entry => entry.version === '20261231_012_persistent_sessions');
+    assert.ok(migration, 'Expected 20261231_012_persistent_sessions migration to be registered');
+    const ddlStatements = [];
+    await migration.up({
+        query: async sql => {
+            ddlStatements.push(sql);
+        }
+    });
+    assert.ok(ddlStatements.some(sql => /CREATE TABLE IF NOT EXISTS agh_sessions/i.test(sql)));
+
+    const originalExecute = db.execute;
+    const originalNodeEnv = process.env.NODE_ENV;
+    const originalAdminUser = process.env.ADMIN_USERNAME;
+    const originalAdminPass = process.env.ADMIN_PASSWORD;
+    const sessionRows = new Map();
+    const customerRows = [];
+
+    process.env.NODE_ENV = 'production';
+    process.env.ADMIN_USERNAME = 'stage25-mgr';
+    process.env.ADMIN_PASSWORD = 'Stage25!StrongPassword24Ch';
+    setSessionPersistenceForTests(true);
+
+    db.execute = async (query, values = []) => {
+        if (query.includes('INSERT INTO agh_sessions')) {
+            const [tokenHash, scope, subjectId, payloadJson, expiresAtMs, lastActivityMs] = values;
+            sessionRows.set(tokenHash, {
+                tokenHash,
+                scope,
+                subjectId,
+                payloadJson,
+                expiresAtMs: Number(expiresAtMs),
+                lastActivityMs: Number(lastActivityMs)
+            });
+            return [{ affectedRows: 1 }, []];
+        }
+        if (query.includes('SELECT payload_json') && query.includes('FROM agh_sessions')) {
+            const [tokenHash, scope] = values;
+            const row = sessionRows.get(tokenHash);
+            return [row && row.scope === scope ? [row] : [], []];
+        }
+        if (query.includes('UPDATE agh_sessions SET last_activity_ms = ?')) {
+            const [lastActivityMs, tokenHash, scope] = values;
+            const row = sessionRows.get(tokenHash);
+            if (row && row.scope === scope) row.lastActivityMs = Number(lastActivityMs);
+            return [{ affectedRows: row ? 1 : 0 }, []];
+        }
+        if (query.includes('DELETE FROM agh_sessions WHERE token_hash = ?')) {
+            sessionRows.delete(values[0]);
+            return [{ affectedRows: 1 }, []];
+        }
+        if (query.includes('DELETE FROM agh_sessions WHERE session_scope = ? AND subject_id = ?')) {
+            const [scope, subjectId] = values;
+            for (const [k, row] of sessionRows.entries()) {
+                if (row.scope === scope && Number(row.subjectId) === Number(subjectId)) sessionRows.delete(k);
+            }
+            return [{ affectedRows: 1 }, []];
+        }
+        if (query.includes('SELECT id FROM agh_customers WHERE LOWER(email) = ?')) {
+            return [customerRows.filter(c => c.email === values[0]), []];
+        }
+        if (query.includes('INSERT INTO agh_customers')) {
+            const record = {
+                id: 512,
+                fullName: values[0],
+                email: values[1],
+                phone: values[2],
+                passwordHash: values[3],
+                active: 1
+            };
+            customerRows.push(record);
+            return [{ insertId: record.id }, []];
+        }
+        throw new Error(`Unexpected Stage 2.5 query: ${query}`);
+    };
+
+    try {
+        const adminLoginRes = await postJson('/api/admin/login', {
+            username: process.env.ADMIN_USERNAME,
+            password: process.env.ADMIN_PASSWORD
+        });
+        assert.equal(adminLoginRes.status, 200);
+        const adminSetCookie = adminLoginRes.headers.get('set-cookie');
+        assert.match(adminSetCookie, /HttpOnly/i);
+        assert.match(adminSetCookie, /SameSite=Strict/i);
+        assert.match(adminSetCookie, /Secure/i);
+        const adminCookie = adminSetCookie.split(';')[0];
+        const adminRawToken = adminCookie.split('=')[1];
+        assert.equal(sessionRows.has(adminRawToken), false, 'Raw bearer token must never be stored directly');
+        assert.equal(sessionRows.has(hashSessionToken(adminRawToken)), true, 'SHA-256 token hash must be persisted');
+
+        // Simulate process restart / empty L1 session map
+        adminSessions.clear();
+        const recoveredAdminSession = await fetch(`${baseUrl}/api/admin/session`, {
+            headers: { Cookie: adminCookie }
+        });
+        assert.deepEqual(await recoveredAdminSession.json(), {
+            authenticated: true,
+            user: {
+                username: 'stage25-mgr',
+                fullName: 'Hotel Manager',
+                role: 'manager'
+            }
+        });
+
+        const custRegRes = await postJson('/api/customer/register', {
+            fullName: 'Persistent Guest',
+            email: 'persist.guest@example.com',
+            phone: '+251 911 222 333',
+            password: 'StrongGuestPass123!'
+        });
+        assert.equal(custRegRes.status, 201);
+        const custSetCookie = custRegRes.headers.get('set-cookie');
+        assert.match(custSetCookie, /HttpOnly/i);
+        assert.match(custSetCookie, /SameSite=Strict/i);
+        assert.match(custSetCookie, /Secure/i);
+        const custCookie = custSetCookie.split(';')[0];
+        const custRawToken = custCookie.split('=')[1];
+
+        // Simulate restart / empty L1 customer map
+        customerSessions.clear();
+        const recoveredCustSession = await fetch(`${baseUrl}/api/customer/session`, {
+            headers: { Cookie: custCookie }
+        });
+        const custBody = await recoveredCustSession.json();
+        assert.equal(custBody.authenticated, true);
+        assert.equal(custBody.customer.email, 'persist.guest@example.com');
+
+        // Logout deletes both L1 and DB row
+        const adminLogoutRes = await fetch(`${baseUrl}/api/admin/logout`, {
+            method: 'POST',
+            headers: { Cookie: adminCookie }
+        });
+        assert.equal(adminLogoutRes.status, 200);
+        assert.equal(sessionRows.has(hashSessionToken(adminRawToken)), false);
+        assert.deepEqual(
+            await (await fetch(`${baseUrl}/api/admin/session`, { headers: { Cookie: adminCookie } })).json(),
+            { authenticated: false }
+        );
+
+        const custLogoutRes = await fetch(`${baseUrl}/api/customer/logout`, {
+            method: 'POST',
+            headers: { Cookie: custCookie }
+        });
+        assert.equal(custLogoutRes.status, 200);
+        assert.equal(sessionRows.has(hashSessionToken(custRawToken)), false);
+    } finally {
+        setSessionPersistenceForTests(null);
+        adminSessions.clear();
+        customerSessions.clear();
+        db.execute = originalExecute;
+        process.env.NODE_ENV = originalNodeEnv;
+        if (originalAdminUser === undefined) delete process.env.ADMIN_USERNAME;
+        else process.env.ADMIN_USERNAME = originalAdminUser;
+        if (originalAdminPass === undefined) delete process.env.ADMIN_PASSWORD;
+        else process.env.ADMIN_PASSWORD = originalAdminPass;
+    }
+});
+
+test('Stage 2.7 staff role change revokes persisted and cached sessions and updates permissions on re-login', async () => {
+    const originalExecute = db.execute;
+    const originalNodeEnv = process.env.NODE_ENV;
+    const originalAdminUser = process.env.ADMIN_USERNAME;
+    const originalAdminPass = process.env.ADMIN_PASSWORD;
+    const sessionRows = new Map();
+    const staffRows = new Map();
+    let nextStaffId = 710;
+
+    process.env.NODE_ENV = 'production';
+    process.env.ADMIN_USERNAME = 'stage27-mgr';
+    process.env.ADMIN_PASSWORD = 'Stage27!StrongPassword24Ch';
+    setSessionPersistenceForTests(true);
+
+    db.execute = async (query, values = []) => {
+        if (query.includes('INSERT INTO agh_sessions')) {
+            const [tokenHash, scope, subjectId, payloadJson, expiresAtMs, lastActivityMs] = values;
+            sessionRows.set(tokenHash, {
+                tokenHash,
+                scope,
+                subjectId,
+                payloadJson,
+                expiresAtMs: Number(expiresAtMs),
+                lastActivityMs: Number(lastActivityMs)
+            });
+            return [{ affectedRows: 1 }, []];
+        }
+        if (query.includes('SELECT payload_json') && query.includes('FROM agh_sessions')) {
+            const [tokenHash, scope] = values;
+            const row = sessionRows.get(tokenHash);
+            return [row && row.scope === scope ? [row] : [], []];
+        }
+        if (query.includes('UPDATE agh_sessions SET last_activity_ms = ?')) {
+            const [lastActivityMs, tokenHash, scope] = values;
+            const row = sessionRows.get(tokenHash);
+            if (row && row.scope === scope) row.lastActivityMs = Number(lastActivityMs);
+            return [{ affectedRows: row ? 1 : 0 }, []];
+        }
+        if (query.includes('DELETE FROM agh_sessions WHERE token_hash = ?')) {
+            sessionRows.delete(values[0]);
+            return [{ affectedRows: 1 }, []];
+        }
+        if (query.includes("JSON_EXTRACT(payload_json, '$.user.role')")) {
+            const [subjectId, newRole] = values;
+            for (const [k, row] of sessionRows.entries()) {
+                if (row.scope === 'admin' && Number(row.subjectId) === Number(subjectId)) {
+                    const parsed = typeof row.payloadJson === 'string' ? JSON.parse(row.payloadJson) : row.payloadJson;
+                    if (parsed?.user?.role !== newRole) sessionRows.delete(k);
+                }
+            }
+            return [{ affectedRows: 1 }, []];
+        }
+        if (query.includes('SELECT id FROM agh_staff WHERE username = ?')) {
+            const match = [...staffRows.values()].filter(s => s.username === values[0]).map(s => ({ id: s.id }));
+            return [match, []];
+        }
+        if (query.includes('INSERT INTO agh_staff')) {
+            const id = nextStaffId++;
+            staffRows.set(id, {
+                id,
+                username: values[0],
+                fullName: values[1],
+                role: values[2],
+                passwordHash: values[3],
+                active: 1
+            });
+            return [{ insertId: id }, []];
+        }
+        if (query.includes('FROM agh_staff WHERE username = ? LIMIT 1')) {
+            const match = [...staffRows.values()].filter(s => s.username === values[0]);
+            return [match, []];
+        }
+        if (query.includes('UPDATE agh_staff SET full_name = ?, role = ?, is_active = ? WHERE id = ?')) {
+            const [fullName, role, active, id] = values;
+            const rec = staffRows.get(Number(id));
+            if (!rec) return [{ affectedRows: 0 }, []];
+            rec.fullName = fullName;
+            rec.role = role;
+            rec.active = active ? 1 : 0;
+            return [{ affectedRows: 1 }, []];
+        }
+        if (query.includes('FROM agh_menu_items')) return [[], []];
+        if (query.includes('FROM agh_room_types') || query.includes('FROM agh_room_inventory')) return [[], []];
+        if (query.includes('FROM agh_rooms')) return [[], []];
+        if (query.includes('FROM agh_bookings')) return [[], []];
+        throw new Error(`Unexpected Stage 2.7 role test query: ${query}`);
+    };
+
+    try {
+        const mgrLogin = await postJson('/api/admin/login', {
+            username: process.env.ADMIN_USERNAME,
+            password: process.env.ADMIN_PASSWORD
+        });
+        assert.equal(mgrLogin.status, 200);
+        const mgrCookie = mgrLogin.headers.get('set-cookie').split(';')[0];
+
+        const createStaffRes = await fetch(`${baseUrl}/api/admin/staff`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: mgrCookie },
+            body: JSON.stringify({
+                username: 'staff.role.test',
+                fullName: 'Role Rotation Staff',
+                role: 'reception',
+                password: 'StrongStaffPass27!'
+            })
+        });
+        assert.equal(createStaffRes.status, 201);
+        const { id: staffId } = await createStaffRes.json();
+
+        const staffLogin1 = await postJson('/api/admin/login', {
+            username: 'staff.role.test',
+            password: 'StrongStaffPass27!'
+        });
+        assert.equal(staffLogin1.status, 200);
+        const oldStaffCookie = staffLogin1.headers.get('set-cookie').split(';')[0];
+        const oldStaffHash = hashSessionToken(oldStaffCookie.split('=')[1]);
+        assert.equal(sessionRows.has(oldStaffHash), true);
+
+        // Reception role can read rooms but not kitchen menu write; before role change works
+        assert.equal((await fetch(`${baseUrl}/api/admin/rooms`, { headers: { Cookie: oldStaffCookie } })).status, 200);
+
+        // Simulate cache miss before role change so revocation is verified across DB + L1
+        adminSessions.clear();
+        const roleChangeRes = await fetch(`${baseUrl}/api/admin/staff/${staffId}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json', Cookie: mgrCookie },
+            body: JSON.stringify({
+                fullName: 'Role Rotation Staff',
+                role: 'kitchen',
+                active: true
+            })
+        });
+        assert.equal(roleChangeRes.status, 200);
+        assert.equal(sessionRows.has(oldStaffHash), false, 'Old role session hash must be deleted from MySQL');
+
+        // Old cookie must fail authentication across protected endpoints and session check
+        assert.deepEqual(
+            await (await fetch(`${baseUrl}/api/admin/session`, { headers: { Cookie: oldStaffCookie } })).json(),
+            { authenticated: false }
+        );
+        assert.equal((await fetch(`${baseUrl}/api/admin/rooms`, { headers: { Cookie: oldStaffCookie } })).status, 401);
+
+        // Re-login gets new kitchen role permissions (allowed /api/admin/menu, denied reception-only /api/admin/rooms)
+        const staffLogin2 = await postJson('/api/admin/login', {
+            username: 'staff.role.test',
+            password: 'StrongStaffPass27!'
+        });
+        assert.equal(staffLogin2.status, 200);
+        const newLoginBody = await staffLogin2.json();
+        assert.equal(newLoginBody.user.role, 'kitchen');
+        const newStaffCookie = staffLogin2.headers.get('set-cookie').split(';')[0];
+        assert.equal((await fetch(`${baseUrl}/api/admin/menu`, { headers: { Cookie: newStaffCookie } })).status, 200);
+        assert.equal((await fetch(`${baseUrl}/api/admin/rooms`, { headers: { Cookie: newStaffCookie } })).status, 403);
+    } finally {
+        setSessionPersistenceForTests(null);
+        adminSessions.clear();
+        customerSessions.clear();
+        db.execute = originalExecute;
+        process.env.NODE_ENV = originalNodeEnv;
+        if (originalAdminUser === undefined) delete process.env.ADMIN_USERNAME;
+        else process.env.ADMIN_USERNAME = originalAdminUser;
+        if (originalAdminPass === undefined) delete process.env.ADMIN_PASSWORD;
+        else process.env.ADMIN_PASSWORD = originalAdminPass;
+    }
+});
+
+test('Stage 2.7 database failure in readPersistentSession fails closed without leaking secrets and recovers', async () => {
+    const originalExecute = db.execute;
+    const originalConsoleError = console.error;
+    const originalNodeEnv = process.env.NODE_ENV;
+    const originalAdminUser = process.env.ADMIN_USERNAME;
+    const originalAdminPass = process.env.ADMIN_PASSWORD;
+    const sessionRows = new Map();
+    let simulateDbFailure = false;
+
+    process.env.NODE_ENV = 'production';
+    process.env.ADMIN_USERNAME = 'stage27-dbfail-mgr';
+    process.env.ADMIN_PASSWORD = 'Stage27!DbFailPassword24Ch';
+    setSessionPersistenceForTests(true);
+    console.error = () => {};
+
+    db.execute = async (query, values = []) => {
+        if (simulateDbFailure) {
+            const err = new Error('PROTOCOL_CONNECTION_LOST: secret_db_host=10.20.30.40 user=agh_prod_app');
+            err.code = 'PROTOCOL_CONNECTION_LOST';
+            throw err;
+        }
+        if (query.includes('INSERT INTO agh_sessions')) {
+            const [tokenHash, scope, subjectId, payloadJson, expiresAtMs, lastActivityMs] = values;
+            sessionRows.set(tokenHash, {
+                tokenHash,
+                scope,
+                subjectId,
+                payloadJson,
+                expiresAtMs: Number(expiresAtMs),
+                lastActivityMs: Number(lastActivityMs)
+            });
+            return [{ affectedRows: 1 }, []];
+        }
+        if (query.includes('SELECT payload_json') && query.includes('FROM agh_sessions')) {
+            const [tokenHash, scope] = values;
+            const row = sessionRows.get(tokenHash);
+            return [row && row.scope === scope ? [row] : [], []];
+        }
+        if (query.includes('UPDATE agh_sessions SET last_activity_ms = ?')) {
+            const [lastActivityMs, tokenHash, scope] = values;
+            const row = sessionRows.get(tokenHash);
+            if (row && row.scope === scope) row.lastActivityMs = Number(lastActivityMs);
+            return [{ affectedRows: row ? 1 : 0 }, []];
+        }
+        throw new Error(`Unexpected Stage 2.7 DB-failure test query: ${query}`);
+    };
+
+    try {
+        const mgrLogin = await postJson('/api/admin/login', {
+            username: process.env.ADMIN_USERNAME,
+            password: process.env.ADMIN_PASSWORD
+        });
+        assert.equal(mgrLogin.status, 200);
+        const validCookie = mgrLogin.headers.get('set-cookie').split(';')[0];
+
+        // Clear L1 cache to force readPersistentSession() to query MySQL during outage
+        adminSessions.clear();
+        simulateDbFailure = true;
+
+        const failedSessionRes = await fetch(`${baseUrl}/api/admin/session`, {
+            headers: { Cookie: validCookie }
+        });
+        assert.equal(failedSessionRes.status, 500);
+        const failedSessionBody = await failedSessionRes.text();
+        assert.doesNotMatch(failedSessionBody, /10\.20\.30\.40|agh_prod_app|PROTOCOL_CONNECTION_LOST/);
+        assert.match(failedSessionBody, /could not be completed/i);
+
+        const failedProtectedRes = await fetch(`${baseUrl}/api/admin/audit-logs`, {
+            headers: { Cookie: validCookie }
+        });
+        assert.equal(failedProtectedRes.status, 500);
+        const failedProtectedBody = await failedProtectedRes.text();
+        assert.doesNotMatch(failedProtectedBody, /10\.20\.30\.40|agh_prod_app|PROTOCOL_CONNECTION_LOST/);
+
+        // Forged/invalid session cookie during DB failure also fails closed without authenticating
+        const forgedRes = await fetch(`${baseUrl}/api/customer/bookings`, {
+            headers: { Cookie: 'agh_customer_session=forged-token-during-outage' }
+        });
+        assert.equal(forgedRes.status, 500);
+        assert.doesNotMatch(await forgedRes.text(), /10\.20\.30\.40|agh_prod_app/);
+
+        // Once DB recovers, valid cookie hydrates and forged cookie returns 401
+        simulateDbFailure = false;
+        const recoveredSession = await fetch(`${baseUrl}/api/admin/session`, {
+            headers: { Cookie: validCookie }
+        });
+        assert.equal(recoveredSession.status, 200);
+        assert.equal((await recoveredSession.json()).authenticated, true);
+
+        const forgedAfterRecovery = await fetch(`${baseUrl}/api/customer/bookings`, {
+            headers: { Cookie: 'agh_customer_session=forged-token-during-outage' }
+        });
+        assert.equal(forgedAfterRecovery.status, 401);
+    } finally {
+        simulateDbFailure = false;
+        setSessionPersistenceForTests(null);
+        adminSessions.clear();
+        customerSessions.clear();
+        db.execute = originalExecute;
+        console.error = originalConsoleError;
+        process.env.NODE_ENV = originalNodeEnv;
+        if (originalAdminUser === undefined) delete process.env.ADMIN_USERNAME;
+        else process.env.ADMIN_USERNAME = originalAdminUser;
+        if (originalAdminPass === undefined) delete process.env.ADMIN_PASSWORD;
+        else process.env.ADMIN_PASSWORD = originalAdminPass;
     }
 });
