@@ -1614,6 +1614,7 @@ p {
 
 .map-container iframe {
     display: block;
+    border: 0;
 }
 
 .map-link {

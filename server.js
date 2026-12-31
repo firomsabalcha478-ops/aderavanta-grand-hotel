@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const fsSync = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('path');
 const express = require('express');
@@ -56,10 +57,11 @@ function assertDatabaseConfiguration(environment = process.env) {
 }
 
 function listenApplication(onListening, environment = process.env) {
+    const port = Number(environment.PORT) || PORT;
     if (environment.NODE_ENV === 'development') {
-        return app.listen(PORT, '127.0.0.1', onListening);
+        return app.listen(port, '127.0.0.1', onListening);
     }
-    return app.listen(PORT, onListening);
+    return app.listen(port, '0.0.0.0', onListening);
 }
 
 if (process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'production') {
@@ -118,6 +120,29 @@ const ADMIN_SESSION_IDLE_MS = 2 * 60 * 60 * 1000;
 const CUSTOMER_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const CUSTOMER_SESSION_IDLE_MS = 6 * 60 * 60 * 1000;
 
+function resolveDatabaseSslConfig(environment = process.env) {
+    if (String(environment.DB_SSL || '').toLowerCase() !== 'true') {
+        return undefined;
+    }
+    const inlineCa = typeof environment.DB_SSL_CA === 'string'
+        ? environment.DB_SSL_CA.replace(/\\n/g, '\n').trim()
+        : '';
+    if (inlineCa) {
+        return { ca: inlineCa, rejectUnauthorized: true };
+    }
+    const caPath = typeof environment.DB_SSL_CA_PATH === 'string'
+        ? environment.DB_SSL_CA_PATH.trim()
+        : '';
+    if (caPath) {
+        const caContent = fsSync.readFileSync(path.resolve(caPath), 'utf8').trim();
+        if (!caContent) {
+            throw new Error('DB_SSL_CA_PATH points to an empty CA certificate file.');
+        }
+        return { ca: caContent, rejectUnauthorized: true };
+    }
+    return { rejectUnauthorized: true };
+}
+
 const db = mysql.createPool({
     host: process.env.DB_HOST,
     port: process.env.DB_PORT ? Number(process.env.DB_PORT) : 3306,
@@ -132,7 +157,7 @@ const db = mysql.createPool({
     charset: 'utf8mb4',
     dateStrings: true,
     decimalNumbers: true,
-    ssl: process.env.DB_SSL === 'true' ? {} : undefined
+    ssl: resolveDatabaseSslConfig(process.env)
 });
 
 app.disable('x-powered-by');
@@ -144,7 +169,7 @@ app.use(function setSecurityHeaders(req, res, next) {
         'Content-Security-Policy': [
             "default-src 'self'",
             "script-src 'self'",
-            "style-src 'self' https://fonts.googleapis.com 'unsafe-inline'",
+            "style-src 'self' https://fonts.googleapis.com",
             "font-src 'self' https://fonts.gstatic.com data:",
             "img-src 'self' https://images.unsplash.com data: blob:",
             "connect-src 'self'",
@@ -1098,7 +1123,14 @@ function isValidMenuCategoryName(name) {
     return stringValue(name, 2, 60);
 }
 
-const menuImageDirectory = path.join(__dirname, 'uploads', 'menu');
+function resolveMenuImageDirectory(environment = process.env) {
+    const configured = typeof environment.MENU_IMAGES_DIR === 'string'
+        ? environment.MENU_IMAGES_DIR.trim()
+        : '';
+    return configured ? path.resolve(configured) : path.join(__dirname, 'uploads', 'menu');
+}
+
+const menuImageDirectory = resolveMenuImageDirectory(process.env);
 const menuImageTypes = new Map([
     ['image/jpeg', { extension: 'jpg', signature: buffer => buffer.length >= 3 &&
         buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff }],
@@ -9823,6 +9855,7 @@ async function start() {
     assertDatabaseConfiguration(process.env);
     await createSchema();
     await runMigrations();
+    await fs.mkdir(menuImageDirectory, { recursive: true });
     const server = listenApplication(() => {
         console.log(`Aderavanta Hotel Server running on port ${PORT}`);
         if (!adminConfigured()) {
@@ -9870,6 +9903,8 @@ module.exports = {
     ensureIndex,
     assertDatabaseConfiguration,
     listenApplication,
+    resolveDatabaseSslConfig,
+    resolveMenuImageDirectory,
     db,
     adminSessions,
     customerSessions,

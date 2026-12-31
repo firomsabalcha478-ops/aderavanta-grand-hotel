@@ -56,13 +56,13 @@ The sample rates and room numbers are hypothetical test fixtures, not hotel busi
 Before deploying schema or application changes, take a provider-managed backup or export the application database. For a MySQL command-line backup, enter the password at the prompt rather than putting it in the command:
 
 ```powershell
-mysqldump --single-transaction --routines --triggers -h DB_HOST -u DB_USER -p DB_NAME > 'C:\secure-backups\hotel-backup.sql'
+mysqldump --single-transaction --routines --triggers --hex-blob -h DB_HOST -u DB_USER -p "--result-file=C:\secure-backups\hotel-backup.sql" DB_NAME
 ```
 
-Store the backup outside the web root and source repository, restrict access to it, and verify that it can be restored to an isolated restore database. Replace the example path with a protected directory on this machine. A restore can overwrite data; confirm the target database is the isolated restore database, never production:
+Store the backup outside the web root and source repository, restrict access to it, and verify that it can be restored to an isolated restore database. Note that `--result-file=` avoids PowerShell UTF-16LE `>` encoding issues that break `mysql.exe` restore. Replace the example path with a protected directory on this machine. A restore can overwrite data; confirm the target database is the isolated restore database, never production:
 
 ```powershell
-mysql -h DB_HOST -u DB_USER -p hotel_reservation_restore_test < 'C:\secure-backups\hotel-backup.sql'
+cmd /c "mysql -h DB_HOST -u DB_USER -p hotel_reservation_restore_test < C:\secure-backups\hotel-backup.sql"
 ```
 
 Base startup uses `CREATE TABLE IF NOT EXISTS`; versioned migrations may alter existing column types while preserving values. Back up production data before applying migrations.

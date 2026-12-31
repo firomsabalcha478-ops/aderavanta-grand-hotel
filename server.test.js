@@ -13,6 +13,8 @@ const {
     ensureColumn,
     assertDatabaseConfiguration,
     listenApplication,
+    resolveDatabaseSslConfig,
+    resolveMenuImageDirectory,
     db,
     adminSessions,
     customerSessions,
@@ -2757,7 +2759,7 @@ test('production cookies include HttpOnly, SameSite=Strict, Path=/, and Secure f
     }
 });
 
-test('development server binds to loopback while production keeps the default bind behavior', () => {
+test('development server binds to loopback while production binds to 0.0.0.0 and honors PORT', () => {
     const originalListen = app.listen;
     const calls = [];
     const onListening = () => {};
@@ -2768,10 +2770,10 @@ test('development server binds to loopback while production keeps the default bi
 
     try {
         listenApplication(onListening, { NODE_ENV: 'development' });
-        listenApplication(onListening, { NODE_ENV: 'production' });
+        listenApplication(onListening, { NODE_ENV: 'production', PORT: '10000' });
 
         assert.deepEqual(calls[0], [Number(process.env.PORT) || 3000, '127.0.0.1', onListening]);
-        assert.deepEqual(calls[1], [Number(process.env.PORT) || 3000, onListening]);
+        assert.deepEqual(calls[1], [10000, '0.0.0.0', onListening]);
     } finally {
         app.listen = originalListen;
     }
@@ -7158,4 +7160,128 @@ test('Phase 11.7 homepage visual accuracy replaces coastal imagery and preserves
     assert.match(html, /id="heroCredDesk"[^>]*>Adama, Ethiopia/);
     assert.match(js, /#heroCredDesk/);
     assert.match(css, /PHASE 11\.7/);
+});
+
+test('Phase 12 production preflight verifies assets, CSP HTML integrity, .gitignore, and strict prod env rules', () => {
+    const { runPreflight, checkProductionEnv } = require('./scripts/production-preflight');
+
+    const repoCheck = runPreflight({ strictProduction: false });
+    assert.equal(repoCheck.ok, true, `Expected preflight to pass, got failures: ${repoCheck.failures.join('; ')}`);
+    assert.equal(repoCheck.menuAssets.totalMenuItems, 16);
+    assert.equal(repoCheck.menuAssets.localMenuImages, 7);
+    assert.equal(repoCheck.menuAssets.externalMenuImages, 9);
+    assert.deepEqual(repoCheck.menuAssets.missingFiles, []);
+    assert.deepEqual(repoCheck.htmlAssets.inlineScripts, []);
+    assert.deepEqual(repoCheck.htmlAssets.inlineStyles, []);
+    assert.deepEqual(repoCheck.htmlAssets.missingRefs, []);
+    assert.match(fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8'), /"style-src 'self' https:\/\/fonts\.googleapis\.com"/);
+    assert.equal(repoCheck.gitignore.ok, true);
+    assert.ok(repoCheck.warnings.some((warning) => warning.includes('uploads/menu/')));
+
+    const insecureProd = checkProductionEnv({
+        NODE_ENV: 'development',
+        DB_NAME: 'hotel_reservation_dev',
+        DB_SSL: 'false',
+        DEMO_DATA_MODE: 'true',
+        ADMIN_PASSWORD: 'replace-with-16plus-char-manager-password',
+        APP_BASE_URL: 'http://localhost:3000'
+    });
+    assert.equal(insecureProd.ok, false);
+    assert.ok(insecureProd.errors.some((err) => err.includes('DB_NAME')));
+    assert.ok(insecureProd.errors.some((err) => err.includes('DEMO_DATA_MODE')));
+    assert.ok(insecureProd.errors.some((err) => err.includes('APP_BASE_URL')));
+
+    const secureProd = checkProductionEnv({
+        NODE_ENV: 'production',
+        TRUST_PROXY: 'true',
+        DB_HOST: 'db.internal.example',
+        DB_USER: 'agh_prod_app',
+        DB_PASSWORD: 'S3cure!DbPasswordWith32CharsMinimum',
+        DB_NAME: 'hotel_reservation',
+        DB_SSL: 'true',
+        DEMO_DATA_MODE: 'false',
+        ALLOW_DEMO_MENU_SEED: 'false',
+        ALLOW_DEMO_ROOM_SEED: 'false',
+        ADMIN_USERNAME: 'grand_manager',
+        ADMIN_PASSWORD: 'S3cure!AdminPassword24Chars',
+        APP_BASE_URL: 'https://book.aderavantagrand.com',
+        CHAPA_SECRET_KEY: 'CHASECK_TEST_REDACTED_EXAMPLE_KEY',
+        CHAPA_WEBHOOK_SECRET: 'WEBHOOK_SECRET_REDACTED_EXAMPLE'
+    });
+    assert.deepEqual(secureProd, { ok: true, errors: [] });
+});
+
+test('Phase 17 Render and DigitalOcean hosting compatibility configures Node 24, SSL CA, MENU_IMAGES_DIR, and env template', () => {
+    const os = require('node:os');
+    const { runPreflight, checkProductionEnv } = require('./scripts/production-preflight');
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
+    const lock = JSON.parse(fs.readFileSync(path.join(__dirname, 'package-lock.json'), 'utf8'));
+    const envTemplate = fs.readFileSync(path.join(__dirname, '.env.production.example'), 'utf8');
+
+    assert.equal(pkg.engines?.node, '>=24 <25');
+    assert.equal(lock.packages?.['']?.engines?.node, '>=24 <25');
+
+    assert.equal(resolveDatabaseSslConfig({ DB_SSL: 'false' }), undefined);
+    assert.deepEqual(resolveDatabaseSslConfig({ DB_SSL: 'true' }), { rejectUnauthorized: true });
+
+    const inlineSsl = resolveDatabaseSslConfig({
+        DB_SSL: 'true',
+        DB_SSL_CA: '-----BEGIN CERTIFICATE-----\\nTESTCERT\\n-----END CERTIFICATE-----'
+    });
+    assert.equal(inlineSsl.rejectUnauthorized, true);
+    assert.match(inlineSsl.ca, /-----BEGIN CERTIFICATE-----\nTESTCERT\n-----END CERTIFICATE-----/);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agh-ca-test-'));
+    try {
+        const caFile = path.join(tmpDir, 'ca-certificate.crt');
+        fs.writeFileSync(caFile, '-----BEGIN CERTIFICATE-----\nFILECERT\n-----END CERTIFICATE-----\n', 'utf8');
+        const pathSsl = resolveDatabaseSslConfig({ DB_SSL: 'true', DB_SSL_CA_PATH: caFile });
+        assert.equal(pathSsl.rejectUnauthorized, true);
+        assert.match(pathSsl.ca, /FILECERT/);
+
+        const emptyCaFile = path.join(tmpDir, 'empty.crt');
+        fs.writeFileSync(emptyCaFile, '   ', 'utf8');
+        assert.throws(() => resolveDatabaseSslConfig({ DB_SSL: 'true', DB_SSL_CA_PATH: emptyCaFile }));
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    assert.equal(resolveMenuImageDirectory({}), path.join(__dirname, 'uploads', 'menu'));
+    assert.equal(
+        resolveMenuImageDirectory({ MENU_IMAGES_DIR: '/var/data/uploads/menu' }),
+        path.resolve('/var/data/uploads/menu')
+    );
+
+    const customDirCheck = runPreflight({
+        rootDir: __dirname,
+        env: { MENU_IMAGES_DIR: path.join(__dirname, 'uploads', 'menu') },
+        strictProduction: false
+    });
+    assert.equal(customDirCheck.ok, true);
+    assert.equal(customDirCheck.menuAssets.localMenuImages, 7);
+
+    const missingCaEnv = checkProductionEnv({
+        NODE_ENV: 'production',
+        TRUST_PROXY: 'true',
+        DB_HOST: 'db.do.example',
+        DB_USER: 'agh_prod_app',
+        DB_PASSWORD: 'S3cure!DbPasswordWith32CharsMinimum',
+        DB_NAME: 'hotel_reservation',
+        DB_SSL: 'true',
+        DB_SSL_CA: 'replace-with-digitalocean-ca-certificate-pem',
+        ADMIN_USERNAME: 'grand_manager',
+        ADMIN_PASSWORD: 'S3cure!AdminPassword24Chars',
+        APP_BASE_URL: 'https://book.aderavantagrand.com',
+        CHAPA_SECRET_KEY: 'CHASECK_TEST_REDACTED_EXAMPLE_KEY',
+        CHAPA_WEBHOOK_SECRET: 'WEBHOOK_SECRET_REDACTED_EXAMPLE'
+    });
+    assert.equal(missingCaEnv.ok, false);
+    assert.ok(missingCaEnv.errors.some((err) => err.includes('DB_SSL_CA')));
+
+    for (const key of [
+        'NODE_ENV=', 'PORT=', 'DB_HOST=', 'DB_PORT=', 'DB_NAME=', 'DB_USER=',
+        'DB_PASSWORD=', 'DB_SSL=', 'DB_SSL_CA=', 'MENU_IMAGES_DIR='
+    ]) {
+        assert.ok(envTemplate.includes(key), `.env.production.example must document ${key}`);
+    }
 });
